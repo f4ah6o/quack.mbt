@@ -10,7 +10,7 @@ const browser = await chromium.launch();
 const frames = [];
 try {
   const context = await browser.newContext({
-    viewport: { width: 760, height: 660 },
+    viewport: { width: 760, height: 724 },
     deviceScaleFactor: 1,
     reducedMotion: 'reduce',
   });
