@@ -1,0 +1,214 @@
+///|
+#derive(Debug)
+pub suberror ClientError {
+  State(String)
+  Remote(@codec.RemoteError)
+}
+
+///|
+priv struct ResultCursor {
+  query_id : @codec.QueryId
+  names : Array[String]
+  types : Array[@codec.Type]
+  mut next : UInt64
+}
+
+///|
+struct Client {
+  mut connection : String
+  mut pending : @codec.Body?
+  mut sequence : UInt64
+  mut cursor : ResultCursor?
+}
+
+///|
+pub fn Client::new() -> Client {
+  { connection: "", pending: None, sequence: 0UL, cursor: None, }
+}
+
+///|
+pub fn Client::connected(self : Client) -> Bool {
+  self.connection != ""
+}
+
+///|
+pub fn Client::reset(self : Client) -> Unit {
+  self.connection = ""
+  self.pending = None
+  self.sequence = 0UL
+  self.cursor = None
+}
+
+///|
+fn Client::start(
+  self : Client,
+  body : @codec.Body,
+  query~ : UInt64? = None,
+) -> Bytes raise {
+  if self.pending is Some(_) {
+    raise State("request already in flight")
+  }
+  let bytes = @codec.encode({ connection: self.connection, query, body, })
+  self.pending = Some(body)
+  bytes
+}
+
+///|
+pub fn Client::connect(
+  self : Client,
+  token : String,
+  heartbeat~ : UInt64 = 60UL,
+) -> Bytes raise {
+  if self.connected() {
+    raise State("already connected")
+  }
+  let connect : @codec.Connect = {
+    token,
+    version: "quack.mbt",
+    platform: "MoonBit",
+    minimum: 3UL,
+    maximum: 3UL,
+    client_id: "",
+    heartbeat,
+  }
+  self.start(Connect(connect))
+}
+
+///|
+pub fn Client::query(
+  self : Client,
+  sql : String,
+  inline_rows~ : UInt64? = None,
+) -> Bytes raise {
+  if !self.connected() {
+    raise State("connection required")
+  }
+  if self.cursor is Some(_) {
+    raise State("finish or cancel the current result first")
+  }
+  if self.sequence >= 0xfffffffffffffffeUL {
+    raise State("query identity exhausted")
+  }
+  let sequence = self.sequence + 1UL
+  let bytes = self.start(
+    Prepare(sql, { upper: 0L, lower: sequence, }, inline_rows),
+    query=Some(sequence),
+  )
+  self.sequence = sequence
+  bytes
+}
+
+///|
+pub fn Client::fetch(self : Client) -> Bytes raise {
+  guard self.cursor is Some(cursor) else { raise State("no active result") }
+  self.start(Fetch(cursor.query_id, cursor.next, cursor.next - 1UL))
+}
+
+///|
+pub fn Client::cancel(self : Client) -> Bytes raise {
+  guard self.cursor is Some(cursor) else { raise State("no active result") }
+  self.start(Cancel(cursor.query_id))
+}
+
+///|
+pub fn Client::heartbeat(self : Client) -> Bytes raise {
+  if !self.connected() {
+    raise State("connection required")
+  }
+  self.start(Heartbeat)
+}
+
+///|
+pub fn Client::disconnect(self : Client) -> Bytes raise {
+  if !self.connected() {
+    raise State("connection required")
+  }
+  self.start(Disconnect)
+}
+
+///|
+pub fn Client::receive(
+  self : Client,
+  bytes : Bytes,
+) -> @codec.QueryResult? raise {
+  guard self.pending is Some(pending) else {
+    raise State("unexpected response")
+  }
+  self.pending = None
+  let message = {
+    errdefer self.reset()
+    @codec.decode(bytes)
+  }
+  if message.body is Error(error) {
+    if error.invalidates || pending is Disconnect {
+      self.reset()
+    }
+    if pending is Fetch(_, _, _) {
+      self.cursor = None
+    }
+    raise Remote(error)
+  }
+  match (pending, message.body) {
+    (Connect(request), Connected(reply)) if reply.protocol == 3UL &&
+      reply.heartbeat == request.heartbeat &&
+      message.connection != "" => {
+      self.connection = message.connection
+      None
+    }
+    (Prepare(_, id, _), Prepared(result, actual)) if id == actual => {
+      if result.more {
+        self.cursor = Some({
+          query_id: id,
+          types: result.types.copy(),
+          names: result.names.copy(),
+          next: 1UL,
+        })
+      }
+      Some(result)
+    }
+    (Fetch(_, index, _), Fetched(batch)) => {
+      guard self.cursor is Some(cursor) else { raise State("no active result") }
+      if batch.chunks.is_empty() {
+        if batch.total != Some(index - 1UL) || batch.index is Some(_) {
+          self.reset()
+          raise State("invalid terminal batch count")
+        }
+        self.cursor = None
+        Some({
+          types: cursor.types.copy(),
+          names: cursor.names.copy(),
+          chunks: [],
+          more: false,
+        })
+      } else {
+        if batch.index != Some(index) ||
+          batch.total is Some(_) ||
+          batch.types != cursor.types ||
+          index == 0xfffffffffffffffeUL {
+          self.reset()
+          raise State("out-of-order batch or schema mismatch")
+        }
+        cursor.next = index + 1UL
+        Some({
+          types: cursor.types.copy(),
+          names: cursor.names.copy(),
+          chunks: batch.chunks,
+          more: true,
+        })
+      }
+    }
+    (Cancel(_), Success) => {
+      self.cursor = None
+      None
+    }
+    (Disconnect, Success) => {
+      self.reset()
+      None
+    }
+    (Heartbeat, Success) => None
+    _ => {
+      self.reset()
+      raise State("response does not match pending request")
+    }
+  }
+}

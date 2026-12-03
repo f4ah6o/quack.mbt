@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Quack SQL console</title>
+<link rel="stylesheet" href="./console.css">
+<main>
+  <header><h1>Quack SQL console</h1><a href="./coverage.json">Compatibility coverage</a></header>
+  <section class="connection" aria-label="Connection">
+    <label>Mode
+      <select id="mode">
+        <option value="local">Local loopback</option>
+        <option value="server">Two tabs · server</option>
+        <option value="client">Two tabs · client</option>
+        <option value="worker">SharedWorker</option>
+        <option value="remote">Upstream HTTP</option>
+      </select>
+    </label>
+    <label>MoonBit target <select id="target"><option value="js">JS</option><option value="wasm-gc">Wasm-GC</option></select></label>
+    <label id="worker-target-field" hidden>Worker target <select id="worker-target"><option value="js">JS</option><option value="wasm-gc">Wasm-GC</option></select></label>
+    <label id="room-field" hidden>Tab room <input id="room" value="lab" maxlength="64"></label>
+    <label id="endpoint-field" hidden>Endpoint <input id="endpoint" type="url" value="http://localhost:9494/quack"></label>
+    <label id="token-field" hidden>Token <input id="token" type="password" autocomplete="off"></label>
+    <button id="connect">Connect</button>
+    <button id="disconnect" disabled>Disconnect</button>
+  </section>
+  <p id="status" role="status">Disconnected</p>
+  <p id="error" role="alert" hidden></p>
+  <div class="workspace">
+    <section>
+      <label for="sql">SQL statement</label>
+      <textarea id="sql" spellcheck="false">SELECT 42 AS answer;</textarea>
+      <button id="run" disabled>Run SQL</button>
+      <div class="result"><table id="result" aria-label="Typed results"></table></div>
+    </section>
+    <section>
+      <h2>Protocol messages</h2>
+      <p id="metrics">Connect to inspect an exchange.</p>
+      <ol id="messages" reversed></ol>
+    </section>
+  </div>
+</main>
+<script type="module" src="./console.js"></script>
+</html>

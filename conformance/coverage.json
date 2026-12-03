@@ -1,0 +1,313 @@
+{
+  "oracle": {
+    "duckdb_version": "v2.0.1",
+    "duckdb_sha": "8d78114e90a53823803660bf821f6073ac87da8c",
+    "quack_sha": "3bc63c01f80a13d57ca02a721dd13908c1d934c1",
+    "protocol_version": 3
+  },
+  "audited_heads": {
+    "f4ah6o/quack.mbt": "0fcaeacb12659f7267aa2650ceaa3cab5d529ffc",
+    "f4ah6o/quackwire.mbt": "8165fb0f96c5b657d6f36653a3b26b643a93958d",
+    "f4ah6o/duckdb.mbt": "20d47c8cf90d0e00f397f0ef2464ea51143ef21e",
+    "f4ah6o/arrow.mbt": "2fd1c918fbb96c2206d2c5515df3aa1928f96af4",
+    "f4ah6o/QMux.mbt": "d9628410858fc8593e171b1a7d2726e0bc073acd",
+    "duckdb/duckdb": "7eb04aa63d02b3e91b5c495b12f75eab5a867511",
+    "duckdb/duckdb-quack": "6c39be239cc827f2896c9fbfe6a6534a411536bc",
+    "tobilg/quack-protocol": "a61469783112bdc4048aa70e013c3cca35f6052d"
+  },
+  "engine_pin": "e9986530d3f3a8358d6d89ce73f7298aabbb049f",
+  "features": [
+    {
+      "category": "wire",
+      "id": "binary serializer",
+      "status": "verified",
+      "reference": "DuckDB src/common/serializer/binary_serializer.cpp",
+      "implementation": "src/codec/binary.mbt",
+      "targets": [
+        "js",
+        "wasm-gc",
+        "native"
+      ],
+      "fixtures": [
+        "wire_wbtest",
+        "actions run 47137967684 / upstream-wire-fixtures"
+      ],
+      "directions": [
+        "MoonBit native → DuckDB v2.0.1",
+        "DuckDB v2.0.1 → MoonBit native"
+      ],
+      "limitations": "Evidence covers the serializer fields exercised by handshake, SELECT 42 and disconnect."
+    },
+    {
+      "category": "wire",
+      "id": "v3 inline messages and flat vectors",
+      "status": "verified",
+      "reference": "Quack src/serialize_quack_message.cpp and DuckDB Vector::Serialize",
+      "implementation": "src/codec/{message,chunk}.mbt",
+      "targets": [
+        "js",
+        "wasm-gc",
+        "native"
+      ],
+      "fixtures": [
+        "wire_wbtest",
+        "actions run 47137967684 / upstream-wire-fixtures"
+      ],
+      "directions": [
+        "MoonBit native → DuckDB v2.0.1",
+        "DuckDB v2.0.1 → MoonBit native",
+        "Chromium JS and Wasm-GC → DuckDB v2.0.1"
+      ],
+      "limitations": "The upstream round trips exercise INTEGER and typed INTEGER NULL. Other scalar layouts have MoonBit-only coverage. Dictionary/sequence, standalone SQLNULL, DECIMAL, INTERVAL and nested types are refused."
+    },
+    {
+      "category": "wire",
+      "id": "unsupported message and type rejection",
+      "status": "explicitly_refused",
+      "reference": "Quack src/include/quack_message.hpp and DuckDB LogicalTypeId",
+      "implementation": "src/codec",
+      "targets": [
+        "js",
+        "wasm-gc",
+        "native"
+      ],
+      "fixtures": [],
+      "directions": [],
+      "limitations": "Unknown message, type metadata and vector kinds fail explicitly."
+    },
+    {
+      "category": "client",
+      "id": "connection, inline SQL, heartbeat and disconnect",
+      "status": "verified",
+      "reference": "Quack src/quack_client.cpp",
+      "implementation": "src/client",
+      "targets": [
+        "js",
+        "wasm-gc",
+        "native"
+      ],
+      "fixtures": [
+        "memory_test",
+        "actions run 47137967684 / upstream-wire-fixtures"
+      ],
+      "directions": [
+        "MoonBit ↔ MoonBit",
+        "MoonBit native → DuckDB v2.0.1"
+      ],
+      "limitations": "Heartbeat coverage is local. Stable client-ID reconnect and parallel request handling are outside this slice."
+    },
+    {
+      "category": "client/server",
+      "id": "sequential FETCH, retry before ACK, terminal count and CANCEL",
+      "status": "verified",
+      "reference": "Quack src/quack_server.cpp and src/serialize_quack_message.cpp",
+      "implementation": "src/{codec,client,server}",
+      "targets": [
+        "js",
+        "wasm-gc",
+        "native"
+      ],
+      "fixtures": [
+        "memory_test: 4100 rows and cancellation"
+      ],
+      "directions": [
+        "MoonBit ↔ MoonBit"
+      ],
+      "limitations": "Bounded materialized results. CANCEL releases retained results. In-flight SQL interruption and upstream FETCH/CANCEL conformance are pending."
+    },
+    {
+      "category": "server",
+      "id": "token and session lease",
+      "status": "verified",
+      "reference": "Quack src/quack_server.cpp",
+      "implementation": "src/server",
+      "targets": [
+        "js",
+        "wasm-gc",
+        "native"
+      ],
+      "fixtures": [
+        "memory_test"
+      ],
+      "directions": [
+        "MoonBit ↔ MoonBit"
+      ],
+      "limitations": "Simple token authentication and a bounded session map. No custom authorization or resume."
+    },
+    {
+      "category": "transport",
+      "id": "MessagePort and BroadcastChannel",
+      "status": "verified",
+      "reference": "Quack transport-independent encapsulation",
+      "implementation": "web/transports.js",
+      "targets": [
+        "js",
+        "wasm-gc"
+      ],
+      "fixtures": [
+        "tests/browser.mjs"
+      ],
+      "directions": [
+        "Chromium / Firefox / WebKit: all four JS and Wasm-GC client/server pairs"
+      ],
+      "limitations": "Same origin, reliable exchange within the active lease. Reload requires a new session."
+    },
+    {
+      "category": "transport",
+      "id": "SharedWorker database",
+      "status": "verified",
+      "reference": "Quack transport-independent encapsulation",
+      "implementation": "web/shared-worker.js",
+      "targets": [
+        "js",
+        "wasm-gc"
+      ],
+      "fixtures": [
+        "tests/browser.mjs"
+      ],
+      "directions": [
+        "Chromium / Firefox / WebKit: JS and Wasm-GC clients on one JS worker"
+      ],
+      "limitations": "Each worker target hosts one shared database."
+    },
+    {
+      "category": "transport",
+      "id": "native HTTP",
+      "status": "verified",
+      "reference": "Quack src/quack_http_server.cpp",
+      "implementation": "src/native_http",
+      "targets": [
+        "native-linux"
+      ],
+      "fixtures": [
+        "native_cli loopback",
+        "actions run 47137967684 / upstream-wire-fixtures"
+      ],
+      "directions": [
+        "MoonBit native → DuckDB v2.0.1",
+        "DuckDB v2.0.1 → MoonBit native"
+      ],
+      "limitations": "Verified against the pinned executable for the inline INTEGER case."
+    },
+    {
+      "category": "transport",
+      "id": "browser fetch",
+      "status": "verified",
+      "reference": "Quack src/quack_http_server.cpp",
+      "implementation": "web/runtime.js",
+      "targets": [
+        "js",
+        "wasm-gc"
+      ],
+      "fixtures": [
+        "actions run 47137967684 / browser-http.jsonl"
+      ],
+      "directions": [
+        "Chromium JS and Wasm-GC → DuckDB v2.0.1"
+      ],
+      "limitations": "Depends on server CORS and browser HTTPS policy."
+    },
+    {
+      "category": "transport",
+      "id": "WebSocket and QMux",
+      "status": "unimplemented",
+      "reference": "Alternative encapsulations",
+      "implementation": null,
+      "targets": [],
+      "fixtures": [],
+      "directions": [],
+      "limitations": "Both transports are optional."
+    },
+    {
+      "category": "sql",
+      "id": "SELECT 42, table creation, insert, typed SELECT",
+      "status": "verified",
+      "reference": "duckdb.mbt engine API",
+      "implementation": "src/backend/engine.mbt",
+      "targets": [
+        "js",
+        "wasm-gc",
+        "native"
+      ],
+      "fixtures": [
+        "memory_test",
+        "tests/browser.mjs"
+      ],
+      "directions": [
+        "MoonBit ↔ MoonBit",
+        "MoonBit native → DuckDB v2.0.1",
+        "DuckDB v2.0.1 → MoonBit native"
+      ],
+      "limitations": "Upstream differential evidence covers SELECT 42 and the browser INTEGER NULL case. DDL and INSERT were tested in browser-local mode."
+    },
+    {
+      "category": "sql",
+      "id": "session settings and temporary objects",
+      "status": "explicitly_refused",
+      "reference": "DuckDB session scoping",
+      "implementation": "src/backend/engine.mbt",
+      "targets": [
+        "js",
+        "wasm-gc",
+        "native"
+      ],
+      "fixtures": [],
+      "directions": [],
+      "limitations": "Requires per-connection engine state."
+    },
+    {
+      "category": "sql",
+      "id": "remote catalogs, ATTACH and transactions",
+      "status": "unimplemented",
+      "reference": "Quack storage extension",
+      "implementation": null,
+      "targets": [],
+      "fixtures": [],
+      "directions": [],
+      "limitations": "Requires reusable engine scan and connection APIs."
+    },
+    {
+      "category": "end-to-end",
+      "id": "both native upstream directions",
+      "status": "verified",
+      "reference": "DuckDB v2.0.1 / Quack v3",
+      "implementation": "scripts/oracle.py",
+      "targets": [
+        "native-linux"
+      ],
+      "fixtures": [
+        "actions run 47137967684 / upstream-wire-fixtures"
+      ],
+      "directions": [
+        "MoonBit native → DuckDB v2.0.1",
+        "DuckDB v2.0.1 → MoonBit native"
+      ],
+      "limitations": "Verified connection and typed SELECT 42 against the pinned executable."
+    },
+    {
+      "category": "end-to-end",
+      "id": "browser JS and Wasm-GC to upstream",
+      "status": "verified",
+      "reference": "DuckDB v2.0.1 / Quack v3",
+      "implementation": "web/runtime.js",
+      "targets": [
+        "js",
+        "wasm-gc"
+      ],
+      "fixtures": [
+        "actions run 47137967684 / browser-http.jsonl"
+      ],
+      "directions": [
+        "Chromium JS → DuckDB v2.0.1",
+        "Chromium Wasm-GC → DuckDB v2.0.1"
+      ],
+      "limitations": "Verified SELECT 42 and typed NULL over HTTP with CORS."
+    }
+  ],
+  "evidence_run": {
+    "repository": "f4ah6o/quack.mbt",
+    "run_id": 47137967684,
+    "head_sha": "6fff066a8ce0770b46820e15f7212c402f588f2f",
+    "artifact_id": 15740552207
+  }
+}

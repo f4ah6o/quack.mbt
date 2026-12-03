@@ -1,0 +1,21 @@
+# Quack v3 inventory notes
+
+DuckDB v2.0.1 includes Quack revision `3bc63c01f80a13d57ca02a721dd13908c1d934c1` in its [extension manifest](https://github.com/duckdb/duckdb/blob/v2.0.1/.github/config/extensions/quack.cmake). The extension's [message declaration](https://github.com/duckdb/duckdb-quack/blob/3bc63c01f80a13d57ca02a721dd13908c1d934c1/src/include/quack_message.hpp) defines version 3. Connection requests supply an inclusive range and the server selects v3 when it is in range. This project uses DuckDB's v2.0.0 storage compatibility options for the wire.
+
+| Area | Pinned behavior | Source |
+| --- | --- | --- |
+| HTTP | GET / explains the endpoint. OPTIONS returns 204 and CORS headers. POST /quack exchanges application/vnd.duckdb bytes. Protocol errors are binary replies, ordinarily HTTP 200. | Quack src/quack_http_server.cpp |
+| Header | Positional object with type (1), optional connection ID (2), required optional query index (3). Body is a second object. | Quack src/serialize_quack_message.cpp |
+| Connection | Connection request includes token, client metadata, version range, optional stable client ID, and heartbeat timeout. Connection ID is in the successful response header. Requests on the session renew its lease. Disconnect releases the connection. | Quack src/quack_server.cpp |
+| Query | PREPARE carries SQL, a signed-upper/unsigned-lower 128-bit query ID, and optional inline row request. PREPARED carries column types and names, wrapped chunks, the query ID, and a more-results flag. | Quack src/serialize_quack_message.cpp |
+| Retrieval | FETCH uses one-based relative batch indexes, an acknowledgment index, and the query ID. FETCH_RESPONSE declares raw DataChunk objects appended after the message body. Terminal replies carry an optional total batch count. | Quack src/quack_server.cpp and src/quack_message.cpp |
+| Writes and control | SEND_DATA (9), SEND_DATA_RESPONSE (14), CANCEL (12), ACK (15), HEARTBEAT (16), DISCONNECT (11), SUCCESS (10), ERROR (100). SEND_DATA can carry trailing chunks. | Quack src/include/quack_message.hpp |
+| Binary | Little-endian uint16 field IDs and 0xffff object ends, ULEB128 unsigned integers/counts, SLEB128 signed integers, sized byte sequences, nullable pointer flags. The parser must know a field's value type to consume it. | DuckDB src/common/serializer/binary_serializer.cpp |
+| Schema | Logical type ID at field 100, optional typed metadata at 101. DECIMAL width and scale, nested child types and names are part of the schema. | DuckDB src/common/types.cpp and src/storage/serialization/serialize_types.cpp |
+| Chunk and vector | Row count, logical types, then vectors. Vector validity uses packed bits stored in 64-bit words. Fixed-width data is little-endian and independent of validity. Variable-width data uses uint32 lengths and a shared byte blob. | DuckDB src/common/types/data_chunk.cpp and src/common/types/vector.cpp |
+| Compression | Vector serialization can use constant, dictionary, sequence and other valid storage forms. Quack does not substitute Arrow IPC or require a separate compression envelope. | DuckDB src/common/types/vector.cpp and Quack src/quack_message.cpp |
+| Errors | Message, exception type, transferable string map, and database invalidation flag. | Quack src/serialize_quack_message.cpp |
+| Catalogs and transactions | The client extension implements remote catalog and storage behavior above the RPCs. SQL is executed in a per-connection DuckDB context. Open streams and query state are tied to the session. | Quack src/storage, src/quack_server.cpp |
+| Browser | Same-origin tab transport and worker envelopes are local. Remote fetch uses the ordinary v3 HTTP request and follows browser CORS, HTTP/HTTPS, and certificate rules. | Quack src/quack_http_server.cpp and web/runtime.js |
+
+[Read the ledger](./coverage.json) for feature evidence and the repository HEADs recorded during the audit. The engine build uses the separate commit pinned in the ledger. quackwire's Pages workflow, JS/Wasm-GC bridge and tab transport informed the demo packaging. Arrow's type and IPC APIs and QMux's stream API were inspected as adjacent implementations. The codec uses DuckDB serialization directly. The third-party TypeScript SDK serves as a cross-check of terms and scope.

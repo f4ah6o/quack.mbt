@@ -1,0 +1,15 @@
+import {
+  "f4ah6o/quack/client",
+  "f4ah6o/quack/codec",
+  "f4ah6o/quack/server",
+  "moonbitlang/core/debug",
+  "moonbitlang/core/encoding/utf8",
+}
+
+supported_targets = "+js+wasm-gc"
+
+pkgtype(kind: "foreign_library")
+
+options(
+  link: { "js": { "format": "esm" } },
+)

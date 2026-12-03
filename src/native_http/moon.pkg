@@ -1,0 +1,9 @@
+import {
+  "f4ah6o/quack/codec",
+  "moonbitlang/async",
+  "moonbitlang/async/http",
+  "moonbitlang/async/io",
+  "moonbitlang/async/socket",
+}
+
+supported_targets = "+native"

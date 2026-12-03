@@ -1,0 +1,26 @@
+:root { color-scheme: dark; font: 15px/1.5 system-ui,sans-serif; background: #101513; color: #e7efe8; }
+body { margin: 0; }
+main { max-width: 1200px; margin: auto; padding: 28px clamp(16px, 5vw, 56px); }
+header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 12px; }
+h1 { font-size: clamp(24px, 4vw, 36px); letter-spacing: -.035em; }
+h2 { margin: 0; font-size: 18px; }
+a { color: #b3e58b; }
+.connection { display: flex; gap: 12px; flex-wrap: wrap; align-items: end; }
+label { display: grid; gap: 5px; }
+[hidden] { display: none !important; }
+input, select, button, textarea { font: inherit; border: 1px solid #42524a; border-radius: 6px; padding: 8px 11px; background: #202923; color: inherit; }
+button { cursor: pointer; background: #c2eea0; color: #152019; font-weight: 650; }
+button:disabled { cursor: default; color: #a2ada6; background: #242d27; }
+#status { color: #b5c5b8; }
+#error { color: #ffbcb2; }
+.workspace { display: grid; grid-template-columns: 1.6fr 1fr; gap: 16px; }
+.workspace section { min-width: 0; border: 1px solid #35453b; border-radius: 8px; padding: 16px; background: #18211c; }
+textarea { margin: 8px 0; box-sizing: border-box; width: 100%; min-height: 140px; resize: vertical; font: 14px/1.6 ui-monospace,monospace; }
+.result { max-height: 440px; overflow: auto; }
+table { width: 100%; margin-top: 14px; border-collapse: collapse; text-align: left; }
+th, td { border-bottom: 1px solid #42524a; padding: 7px; white-space: pre-wrap; }
+th small { display: block; color: #afc4b2; }
+#metrics { color: #afc4b2; }
+#messages { max-height: 440px; overflow: auto; padding-left: 26px; }
+#messages li { border-bottom: 1px solid #35453b; padding: 7px 0; }
+@media (max-width: 740px) { .workspace { grid-template-columns: 1fr; } }
