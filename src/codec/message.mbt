@@ -37,11 +37,23 @@ pub(all) struct RemoteError {
 
 ///|
 #derive(Eq, Debug)
+pub(all) struct Batch {
+  types : Array[Type]
+  chunks : Array[Chunk]
+  index : UInt64?
+  total : UInt64?
+}
+
+///|
+#derive(Eq, Debug)
 pub(all) enum Body {
   Connect(Connect)
   Connected(Connected)
   Prepare(String, QueryId, UInt64?)
   Prepared(QueryResult, QueryId)
+  Fetch(QueryId, UInt64, UInt64)
+  Fetched(Batch)
+  Cancel(QueryId)
   Disconnect
   Heartbeat
   Success
@@ -63,6 +75,9 @@ fn Body::tag(self : Body) -> UInt64 {
     Connected(_) => 2UL
     Prepare(_, _, _) => 3UL
     Prepared(_, _) => 4UL
+    Fetch(_, _, _) => 7UL
+    Fetched(_) => 8UL
+    Cancel(_) => 12UL
     Success => 10UL
     Disconnect => 11UL
     Heartbeat => 16UL
@@ -114,7 +129,7 @@ fn Reader::prepared(self : Reader) -> Body raise WireError {
         raise Malformed("missing DataChunk payload or schema")
       }
       self.field(300)
-      let chunk = self.chunk(types, budget)
+      let (_, chunk) = self.chunk(Some(types), budget)
       self.field(end_object)
       budget -= chunk.rows * types.length()
       chunks.push(chunk)
@@ -201,6 +216,31 @@ pub fn encode(message : Message) -> Bytes raise WireError {
       }
     }
     Prepared(result, id) => writer.prepared(result, id)
+    Fetch(id, index, ack) => {
+      writer.query_id(1, id)
+      if index != 0UL {
+        writer.index_field(2, index)
+      }
+      if ack != 0UL {
+        writer.index_field(3, ack)
+      }
+    }
+    Fetched(batch) => {
+      if batch.chunks.length() > max_chunks ||
+        batch.types.length() > max_columns {
+        raise Limit("batch exceeds chunk or column budget")
+      }
+      if !batch.chunks.is_empty() {
+        writer.index_field(1, batch.chunks.length().to_uint64())
+      }
+      if batch.total is Some(total) {
+        writer.index_field(2, total)
+      }
+      if batch.index is Some(index) {
+        writer.index_field(3, index)
+      }
+    }
+    Cancel(id) => writer.query_id(1, id)
     Error(error) => {
       writer.text_field(1, error.message)
       writer.text_field(2, error.kind)
@@ -225,10 +265,43 @@ pub fn encode(message : Message) -> Bytes raise WireError {
     Disconnect | Heartbeat | Success => ()
   }
   writer.field(end_object)
+  if message.body is Fetched(batch) {
+    let mut budget = max_cells
+    for chunk in batch.chunks {
+      budget -= chunk.rows * batch.types.length()
+      if budget < 0 {
+        raise Limit("batch exceeds cell budget")
+      }
+      writer.chunk(batch.types, chunk)
+    }
+  }
   if writer.bytes.length() > max_message_bytes {
     raise Limit("message exceeds byte budget")
   }
   Bytes::from_array(writer.bytes)
+}
+
+///|
+fn Reader::batch(self : Reader) -> Batch raise WireError {
+  let count = self.optional_index(1, 0UL)
+  if count > max_chunks.to_uint64() {
+    raise Limit("too many chunks in batch")
+  }
+  let total_value = self.optional_index(2, unset_index)
+  let index_value = self.optional_index(3, unset_index)
+  let total = if total_value == unset_index { None } else { Some(total_value) }
+  let index = if index_value == unset_index { None } else { Some(index_value) }
+  self.field(end_object)
+  let mut schema = None
+  let chunks = []
+  let mut budget = max_cells
+  for _ in 0..<count.to_int() {
+    let (types, chunk) = self.chunk(schema, budget)
+    schema = Some(types)
+    budget -= chunk.rows * types.length()
+    chunks.push(chunk)
+  }
+  { types: schema.unwrap_or([]), chunks, index, total, }
 }
 
 ///|
@@ -244,6 +317,13 @@ pub fn decode(bytes : Bytes) -> Message raise WireError {
   let query_index = reader.uleb()
   let query = if query_index == unset_index { None } else { Some(query_index) }
   reader.field(end_object)
+  if tag == 8UL {
+    let batch = reader.batch()
+    if reader.position != bytes.length() {
+      raise Malformed("trailing batch bytes")
+    }
+    return { connection, query, body: Fetched(batch), }
+  }
   let body = match tag {
     1UL => {
       let token = reader.optional_text(1)
@@ -277,6 +357,13 @@ pub fn decode(bytes : Bytes) -> Message raise WireError {
       Prepare(sql, id, if rows == unset_index { None } else { Some(rows) })
     }
     4UL => reader.prepared()
+    7UL => {
+      let id = reader.query_id(1)
+      let index = reader.optional_index(2, 0UL)
+      let ack = reader.optional_index(3, 0UL)
+      Fetch(id, index, ack)
+    }
+    12UL => Cancel(reader.query_id(1))
     10UL => Success
     11UL => Disconnect
     16UL => Heartbeat

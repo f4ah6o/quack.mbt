@@ -64,3 +64,56 @@ test "failed auth and expired session" {
   assert_true(expired is Err(@client.Remote(_)))
   assert_eq(s.session_count(), 0)
 }
+
+///|
+test "fetch a deferred result, retry a batch, then consume the terminal count" {
+  let c = @client.Client::new()
+  let s = @server.Server::new("secret", () => "local-session")
+  ignore(@transport.exchange_memory(c, s, c.connect("secret"), 0L))
+  let first = @transport.exchange_memory(
+    c,
+    s,
+    c.query("SELECT i FROM range(4100) AS t(i)", inline_rows=Some(0UL)),
+    1L,
+  ).unwrap()
+  assert_true(first.more)
+  assert_true(first.chunks.is_empty())
+  let request = c.fetch()
+  let one = s.exchange(request, 2L)
+  assert_eq(s.exchange(request, 3L), one)
+  let mut result = c.receive(one).unwrap()
+  let mut expected = 0L
+  while true {
+    for chunk in result.chunks {
+      for value in chunk.columns[0] {
+        @debug.assert_eq(value, @codec.Signed(expected))
+        expected += 1L
+      }
+    }
+    if !result.more {
+      break
+    }
+    result = @transport.exchange_memory(c, s, c.fetch(), 4L).unwrap()
+  }
+  assert_eq(expected, 4100L)
+  ignore(@transport.exchange_memory(c, s, c.disconnect(), 5L))
+  assert_eq(s.session_count(), 0)
+}
+
+///|
+test "cancel releases a deferred result and keeps the connection usable" {
+  let c = @client.Client::new()
+  let s = @server.Server::new("secret", () => "local-session")
+  ignore(@transport.exchange_memory(c, s, c.connect("secret"), 0L))
+  ignore(
+    @transport.exchange_memory(
+      c,
+      s,
+      c.query("SELECT 42", inline_rows=Some(0UL)),
+      1L,
+    ),
+  )
+  ignore(@transport.exchange_memory(c, s, c.cancel(), 2L))
+  let result = @transport.exchange_memory(c, s, c.query("SELECT 43"), 3L).unwrap()
+  @debug.assert_eq(result.chunks[0].columns, [[@codec.Signed(43L)]])
+}

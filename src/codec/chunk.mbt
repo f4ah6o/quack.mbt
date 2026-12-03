@@ -337,22 +337,25 @@ let max_chunk_rows : Int32 = 2048
 ///|
 fn Reader::chunk(
   self : Reader,
-  types : Array[Type],
+  expected : Array[Type]?,
   budget : Int32,
-) -> Chunk raise WireError {
+) -> (Array[Type], Chunk) raise WireError {
   self.field(100)
   let rows = self.count(max_chunk_rows)
-  if rows * types.length() > budget {
+  self.field(101)
+  let count = self.count(max_columns)
+  if count == 0 {
+    raise Malformed("chunk has no columns")
+  }
+  if rows * count > budget {
     raise Limit("result exceeds cell budget")
   }
-  self.field(101)
-  if self.count(max_columns) != types.length() {
-    raise Malformed("chunk schema arity mismatch")
+  let types = []
+  for _ in 0..<count {
+    types.push(self.logical_type())
   }
-  for typ in types {
-    if self.logical_type() != typ {
-      raise Malformed("chunk schema type mismatch")
-    }
+  if expected is Some(schema) && schema != types {
+    raise Malformed("chunk schema mismatch")
   }
   self.field(102)
   if self.count(max_columns) != types.length() {
@@ -363,7 +366,7 @@ fn Reader::chunk(
     columns.push(self.vector(typ, rows))
   }
   self.field(end_object)
-  { rows, columns, }
+  (types, { rows, columns, })
 }
 
 ///|

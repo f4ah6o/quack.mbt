@@ -43,6 +43,7 @@ pub async fn exchange(origin : String, bytes : Bytes) -> Bytes {
       extra_headers=headers([
         ("Content-Type", media_type),
         ("Accept", media_type),
+        ("Content-Length", bytes.length().to_string()),
       ]),
     )
     if response.code != 200 {
@@ -69,6 +70,7 @@ async fn answer(
     reason,
     extra_headers=headers([
       ("Content-Type", content_type),
+      ("Content-Length", body.length().to_string()),
       ("Access-Control-Allow-Origin", "*"),
       ("Access-Control-Allow-Methods", "GET, POST, OPTIONS"),
       ("Access-Control-Allow-Headers", "Content-Type, Accept"),

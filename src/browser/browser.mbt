@@ -84,6 +84,7 @@ fn receive() -> Bytes raise {
         "types": Json::array(
           result.types.map(typ => Json::string(@debug.to_string(typ))),
         ),
+        "more": Json::boolean(result.more),
         "rows": Json::array(rows.map(row => Json::array(row))),
         "connected": Json::boolean(client.connected()),
       })
@@ -133,6 +134,8 @@ fn operate(op : Int32, now_ms : Int64) -> Bytes raise {
       server.val = None
       b""
     }
+    9 => client.fetch()
+    10 => client.cancel()
     _ => raise UnknownOperation
   }
 }

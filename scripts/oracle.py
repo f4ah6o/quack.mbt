@@ -99,6 +99,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("duckdb")
     parser.add_argument("moonbit")
+    parser.add_argument("--browser", action="store_true")
     parser.add_argument("--out", type=Path, default=Path("test-results/oracle"))
     args = parser.parse_args()
     assert run(args.duckdb, "PRAGMA version;").split("|")[1].startswith(EXPECTED)
@@ -120,6 +121,14 @@ def main():
             assert 'names: ["answer"]' in result and "types: [Integer]" in result
             assert re.search(r"columns: \[\[Signed\(42\)\]\]", result), result
             check_exchange(records)
+        if args.browser:
+            browser = subprocess.check_output(
+                ["node", "tests/browser.mjs"],
+                text=True, timeout=150,
+                env={**env, "QUACK_HTTP_ENDPOINT": f"http://127.0.0.1:{UPSTREAM}/quack"},
+            )
+            (args.out / "browser-http.jsonl").write_text(browser)
+            print(browser, end="", flush=True)
     print("MoonBit native → DuckDB: PASS", flush=True)
     with process([args.moonbit, "serve", f"127.0.0.1:{MOONBIT}"], env=env) as moonbit:
         wait_for_endpoint(MOONBIT, moonbit)

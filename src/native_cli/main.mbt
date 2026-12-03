@@ -46,10 +46,23 @@ async fn main {
             },
           )
         })
-        client.receive(@native_http.exchange(origin, client.query(sql)))
+        let initial = client
+          .receive(@native_http.exchange(origin, client.query(sql)))
+          .unwrap()
+        let mut more = initial.more
+        while more {
+          let batch = client
+            .receive(@native_http.exchange(origin, client.fetch()))
+            .unwrap()
+          for chunk in batch.chunks {
+            initial.chunks.push(chunk)
+          }
+          more = batch.more
+        }
+        { ..initial, more: false, }
       }
       ignore(client.receive(@native_http.exchange(origin, client.disconnect())))
-      println(@debug.to_string(result.unwrap()))
+      println(@debug.to_string(result))
     }
     _ =>
       fail(

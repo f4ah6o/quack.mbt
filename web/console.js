@@ -7,8 +7,8 @@ const target = get('target');
 const status = get('status');
 const error = get('error');
 const sql = get('sql');
-const operations = ['CONNECT', 'PREPARE', 'DISCONNECT', 'HEARTBEAT'];
-const responses = {2: 'CONNECTED', 4: 'PREPARED', 10: 'SUCCESS', 100: 'ERROR'};
+const operations = {0:'CONNECT', 1:'PREPARE', 2:'DISCONNECT', 3:'HEARTBEAT', 9:'FETCH', 10:'CANCEL'};
+const responses = {2: 'CONNECTED', 4: 'PREPARED', 8: 'FETCHED', 10: 'SUCCESS', 100: 'ERROR'};
 let active = null;
 let busy = false;
 
@@ -162,6 +162,15 @@ get('disconnect').onclick = () => run(async () => {
 });
 get('run').onclick = () => run(async () => {
   const result = await exchange(1, sql.value);
+  let seen = result.rows.length;
+  if (result.rows.length > 1000) result.rows.length = 1000;
+  let more = result.more;
+  while (more) {
+    const batch = await exchange(9);
+    seen += batch.rows.length;
+    if (result.rows.length < 1000) result.rows.push(...batch.rows.slice(0, 1000 - result.rows.length));
+    more = batch.more;
+  }
   const table = get('result');
   table.replaceChildren();
   const head = table.createTHead().insertRow();
@@ -173,16 +182,16 @@ get('run').onclick = () => run(async () => {
     head.append(header);
   }
   const body = table.createTBody();
-  for (const values of result.rows.slice(0, 1000)) {
+  for (const values of result.rows) {
     const row = body.insertRow();
     for (const value of values) {
       row.insertCell().textContent = value === null ? 'NULL' :
         Array.isArray(value) ? value.map(byte => byte.toString(16).padStart(2, '0')).join('') : value;
     }
   }
-  if (result.rows.length > 1000) {
+  if (seen > 1000) {
     const caption = table.createCaption();
-    caption.textContent = `Showing the first 1,000 of ${result.rows.length} rows`;
+    caption.textContent = `Showing the first 1,000 of ${seen} rows`;
   }
 });
 addEventListener('pagehide', close);
