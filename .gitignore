@@ -1,0 +1,7 @@
+/_build/
+/.mooncakes/
+/moon.work
+/vendor/
+/test-results/
+/dist/
+/node_modules/

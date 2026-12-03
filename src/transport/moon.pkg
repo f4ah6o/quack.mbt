@@ -1,0 +1,9 @@
+import {
+  "f4ah6o/quack/client",
+  "f4ah6o/quack/codec",
+  "f4ah6o/quack/server",
+}
+
+import {
+  "moonbitlang/core/debug",
+} for "test"

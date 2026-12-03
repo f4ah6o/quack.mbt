@@ -1,0 +1,112 @@
+///|
+#derive(Debug)
+pub suberror ExecutionError {
+  Sql(String)
+  Unsupported(String)
+  Limit(String)
+}
+
+///|
+fn wire_type(typ : @engine.LogicalType) -> @codec.Type raise ExecutionError {
+  match typ {
+    Boolean => Boolean
+    TinyInt => TinyInt
+    SmallInt => SmallInt
+    Integer => Integer
+    BigInt => BigInt
+    UTinyInt => UTinyInt
+    USmallInt => USmallInt
+    UInteger => UInteger
+    UBigInt => UBigInt
+    Float => Float
+    Double => Double
+    Varchar => Varchar
+    Blob => Blob
+    Date => Date
+    Time => Time
+    Timestamp => Timestamp
+    _ => raise Unsupported("engine result type \{@debug.to_string(typ)}")
+  }
+}
+
+///|
+fn wire_value(
+  typ : @codec.Type,
+  value : @engine.Scalar,
+) -> @codec.Value raise ExecutionError {
+  match (typ, value) {
+    (_, Null) => Null
+    (Boolean, Bool(value)) => Boolean(value)
+    (UTinyInt | USmallInt | UInteger | UBigInt, Int(value)) =>
+      Unsigned(value.reinterpret_as_uint64())
+    (TinyInt | SmallInt | Integer | BigInt, Int(value)) => Signed(value)
+    (Float, Float(value)) => Float(value)
+    (Double, Double(value)) => Double(value)
+    (Varchar, String(value)) => Text(value)
+    (Blob, Blob(value)) => Binary(value)
+    (Date, Date(value)) => Signed(value.to_int64())
+    (Timestamp, Timestamp(value)) => Signed(value)
+    (Time, Temporal(kind=TimeMicros, value~, ..)) => Signed(value)
+    _ =>
+      raise Unsupported(
+        "engine value representation for \{@debug.to_string(typ)}",
+      )
+  }
+}
+
+///|
+pub fn execute(
+  db : @engine.Database,
+  sql : String,
+) -> @codec.QueryResult raise ExecutionError {
+  match @engine.parse_sql(sql) {
+    Ok(Set(..) | Reset(..) | Pragma(..)) =>
+      raise Unsupported("session settings require per-connection engine state")
+    Ok(
+      CreateTable(temp=true, ..)
+      | CreateTableAs(temp=true, ..)
+      | CreateView(temp=true, ..),
+    ) =>
+      raise Unsupported("temporary objects require per-connection engine state")
+    Ok(_) => ()
+    Err(@engine.NotSupported(feature~, detail~)) =>
+      raise Unsupported("\{feature}: \{detail}")
+    Err(error) => raise Sql(error.message())
+  }
+  let output = match db.execute(sql) {
+    Ok(output) => output
+    Err(@engine.NotSupported(feature~, detail~)) =>
+      raise Unsupported("\{feature}: \{detail}")
+    Err(error) => raise Sql(error.message())
+  }
+  let types = []
+  for typ in output.types {
+    types.push(wire_type(typ))
+  }
+  let chunks = []
+  let mut cells = 0
+  for chunk in output.chunks {
+    if chunk.row_count == 0 {
+      continue
+    }
+    cells += chunk.row_count * types.length()
+    if cells > 524288 || chunks.length() >= 64 {
+      raise Limit("inline result exceeds cell or chunk budget")
+    }
+    let columns = []
+    for index, column in chunk.columns {
+      let values = []
+      for row in 0..<chunk.row_count {
+        values.push(wire_value(types[index], column.value_at(row)))
+      }
+      columns.push(values)
+    }
+    chunks.push(@codec.Chunk::{ rows: chunk.row_count, columns, })
+  }
+  { types, names: output.names, chunks, more: false, }
+}
+
+///|
+pub fn new_database() -> @engine.Database {
+  @engine.Database::new()
+}

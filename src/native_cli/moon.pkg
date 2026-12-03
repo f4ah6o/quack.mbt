@@ -1,0 +1,13 @@
+import {
+  "f4ah6o/quack/client",
+  "f4ah6o/quack/server",
+  "f4ah6o/quack/native_http",
+  "moonbitlang/async",
+  "moonbitlang/async/fs",
+  "moonbitlang/core/env",
+  "moonbitlang/core/debug",
+}
+
+supported_targets = "+native"
+
+pkgtype(kind: "executable")
