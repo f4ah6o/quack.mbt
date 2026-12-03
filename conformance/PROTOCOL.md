@@ -4,7 +4,7 @@ DuckDB v2.0.1 includes Quack revision `3bc63c01f80a13d57ca02a721dd13908c1d934c1`
 
 | Area | Pinned behavior | Source |
 | --- | --- | --- |
-| HTTP | GET /quack explains the endpoint. OPTIONS returns 204 and CORS headers. POST /quack exchanges application/vnd.duckdb bytes. Protocol errors are binary replies, ordinarily HTTP 200. | Quack src/quack_http_server.cpp |
+| HTTP | GET / explains the endpoint. OPTIONS returns 204 and CORS headers. POST /quack exchanges application/vnd.duckdb bytes. Protocol errors are binary replies, ordinarily HTTP 200. | Quack src/quack_http_server.cpp |
 | Header | Positional object with type (1), optional connection ID (2), required optional query index (3). Body is a second object. | Quack src/serialize_quack_message.cpp |
 | Connection | Connection request includes token, client metadata, version range, optional stable client ID, and heartbeat timeout. Connection ID is in the successful response header. Requests on the session renew its lease. Disconnect releases the connection. | Quack src/quack_server.cpp |
 | Query | PREPARE carries SQL, a signed-upper/unsigned-lower 128-bit query ID, and optional inline row request. PREPARED carries column types and names, wrapped chunks, the query ID, and a more-results flag. | Quack src/serialize_quack_message.cpp |

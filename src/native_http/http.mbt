@@ -100,6 +100,12 @@ pub async fn serve(
     listener.run_forever(
       (request, reader, conn) => {
         @async.with_timeout(8000, () => {
+          if request.path == "/" && request.meth is Get {
+            answer(
+              conn, 200, "OK", b"DuckDB Quack RPC endpoint\n", "text/plain",
+            )
+            return
+          }
           if request.path != "/quack" {
             answer(conn, 404, "Not Found", b"", "text/plain")
             return

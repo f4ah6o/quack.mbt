@@ -37,13 +37,15 @@ async fn main {
         client.receive(@native_http.exchange(origin, client.connect(token))),
       )
       let result = {
-        errdefer ignore(
-          Some(
-            client.receive(@native_http.exchange(origin, client.disconnect())),
-          ) catch {
-            _ => None
-          },
-        )
+        errdefer @async.protect_from_cancel(() => {
+          ignore(
+            Some(
+              client.receive(@native_http.exchange(origin, client.disconnect())),
+            ) catch {
+              _ => None
+            },
+          )
+        })
         client.receive(@native_http.exchange(origin, client.query(sql)))
       }
       ignore(client.receive(@native_http.exchange(origin, client.disconnect())))

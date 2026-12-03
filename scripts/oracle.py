@@ -41,7 +41,7 @@ def wait_for_endpoint(port, child):
         if child.poll() is not None:
             raise RuntimeError(f"peer on {port} exited ({child.returncode})")
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/quack", timeout=0.5) as response:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=0.5) as response:
                 if response.status == 200:
                     return
         except (OSError, urllib.error.URLError):
@@ -104,6 +104,7 @@ def main():
     assert run(args.duckdb, "PRAGMA version;").split("|")[1].startswith(EXPECTED)
     run(args.duckdb, "INSTALL quack; LOAD quack;")
     extension = run(args.duckdb, "LOAD quack; SELECT extension_version FROM duckdb_extensions() WHERE extension_name = 'quack';")
+    assert extension.startswith("3bc63c01f8"), extension
     print(f"Oracle DuckDB v2.0.1 ({EXPECTED}), Quack extension {extension}", flush=True)
     env = {**os.environ, "QUACK_TOKEN": TOKEN}
     with process(
