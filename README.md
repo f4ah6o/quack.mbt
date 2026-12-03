@@ -2,7 +2,15 @@
 
 DuckDB Quack v3 protocol and SQL server in MoonBit. The codec, client, session state and `f4ah6o/duckdb/engine` integration build for JS, Wasm-GC and Native. Browser-local SQL uses the engine compiled into the selected target. The host adapters deliver the same binary messages over MessagePort, BroadcastChannel and HTTP.
 
-The current scope is token handshake, single inline query results, heartbeat, and disconnect. See [compatibility](COMPATIBILITY.md) for evidence and [protocol inventory](conformance/PROTOCOL.md) for the upstream references and message families. Upstream interoperability has its own executable gate.
+The current scope is token handshake, inline and sequentially fetched query results, heartbeat, and disconnect. See [compatibility](COMPATIBILITY.md) for evidence and [protocol inventory](conformance/PROTOCOL.md) for the upstream references and message families. Upstream interoperability has its own executable gate.
+
+## Two-tab demo
+
+A Wasm-GC tab hosts the MoonBit SQL engine. A JS tab creates a table, inserts two rows, and reads the typed results over BroadcastChannel. The message inspector shows the Quack request and response sizes.
+
+[![Two tabs running Quack SQL with a Wasm-GC server and a JS client](docs/quack-two-tabs.gif)](https://f4ah6o.github.io/quackwire.mbt/quack/)
+
+[Open the live console](https://f4ah6o.github.io/quackwire.mbt/quack/)
 
 ## Run locally
 
