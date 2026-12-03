@@ -4,18 +4,19 @@ DuckDB `v2.0.1` at `8d78114e90a53823803660bf821f6073ac87da8c`. Quack v3 at `3bc6
 
 | Layer | Feature | Status | Verification direction | Limitation |
 | --- | --- | --- | --- | --- |
-| wire | binary serializer | implemented_unverified | MoonBit self-consistency | Upstream fixture exchange is a separate CI gate. |
-| wire | v3 inline messages and flat vectors | implemented_unverified | MoonBit self-consistency | Scalar subset with typed NULL validity. Compressed dictionary/sequence, standalone SQLNULL, DECIMAL, INTERVAL and nested types are refused. |
+| wire | binary serializer | verified | MoonBit native → DuckDB v2.0.1; DuckDB v2.0.1 → MoonBit native | Evidence covers the serializer fields exercised by handshake, SELECT 42 and disconnect. |
+| wire | v3 inline messages and flat vectors | verified | MoonBit native → DuckDB v2.0.1; DuckDB v2.0.1 → MoonBit native; Chromium JS and Wasm-GC → DuckDB v2.0.1 | The upstream round trips exercise INTEGER and typed INTEGER NULL. Other scalar layouts have MoonBit-only coverage. Dictionary/sequence, standalone SQLNULL, DECIMAL, INTERVAL and nested types are refused. |
 | wire | unsupported message and type rejection | explicitly_refused | Pending | Unknown message, type metadata and vector kinds fail explicitly. |
-| client | connection, inline SQL, heartbeat and disconnect | verified | MoonBit ↔ MoonBit | No FETCH, reconnect cache or cancellation. |
+| client | connection, inline SQL, heartbeat and disconnect | verified | MoonBit ↔ MoonBit; MoonBit native → DuckDB v2.0.1 | Heartbeat coverage is local. Stable client-ID reconnect and parallel request handling are outside this slice. |
+| client/server | sequential FETCH, retry before ACK, terminal count and CANCEL | verified | MoonBit ↔ MoonBit | Bounded materialized results. CANCEL releases retained results. In-flight SQL interruption and upstream FETCH/CANCEL conformance are pending. |
 | server | token and session lease | verified | MoonBit ↔ MoonBit | Simple token authentication and a bounded session map. No custom authorization or resume. |
-| transport | MessagePort and BroadcastChannel | verified | Chromium JS/JS; Chromium JS/Wasm-GC; Chromium Wasm-GC/JS; Chromium Wasm-GC/Wasm-GC | Same origin, reliable exchange within the active lease. Reload requires a new session. |
-| transport | SharedWorker database | implemented_unverified | Pending | Each worker target hosts one shared database. |
-| transport | native HTTP | verified | MoonBit ↔ MoonBit | No upstream interoperability claim. |
-| transport | browser fetch | implemented_unverified | Pending | Depends on server CORS and browser HTTPS policy. |
+| transport | MessagePort and BroadcastChannel | verified | Chromium / Firefox / WebKit: all four JS and Wasm-GC client/server pairs | Same origin, reliable exchange within the active lease. Reload requires a new session. |
+| transport | SharedWorker database | verified | Chromium / Firefox / WebKit: JS and Wasm-GC clients on one JS worker | Each worker target hosts one shared database. |
+| transport | native HTTP | verified | MoonBit native → DuckDB v2.0.1; DuckDB v2.0.1 → MoonBit native | Verified against the pinned executable for the inline INTEGER case. |
+| transport | browser fetch | verified | Chromium JS and Wasm-GC → DuckDB v2.0.1 | Depends on server CORS and browser HTTPS policy. |
 | transport | WebSocket and QMux | unimplemented | Pending | Both transports are optional. |
-| sql | SELECT 42, table creation, insert, typed SELECT | verified | MoonBit ↔ MoonBit | No matching upstream SQL differential run recorded. |
+| sql | SELECT 42, table creation, insert, typed SELECT | verified | MoonBit ↔ MoonBit; MoonBit native → DuckDB v2.0.1; DuckDB v2.0.1 → MoonBit native | Upstream differential evidence covers SELECT 42 and the browser INTEGER NULL case. DDL and INSERT were tested in browser-local mode. |
 | sql | session settings and temporary objects | explicitly_refused | Pending | Requires per-connection engine state. |
 | sql | remote catalogs, ATTACH and transactions | unimplemented | Pending | Requires reusable engine scan and connection APIs. |
-| end-to-end | both native upstream directions | implemented_unverified | Pending | Requires the pinned executable and Quack extension. |
-| end-to-end | browser JS and Wasm-GC to upstream | implemented_unverified | Pending | Requires real browser and upstream tests. |
+| end-to-end | both native upstream directions | verified | MoonBit native → DuckDB v2.0.1; DuckDB v2.0.1 → MoonBit native | Verified connection and typed SELECT 42 against the pinned executable. |
+| end-to-end | browser JS and Wasm-GC to upstream | verified | Chromium JS → DuckDB v2.0.1; Chromium Wasm-GC → DuckDB v2.0.1 | Verified SELECT 42 and typed NULL over HTTP with CORS. |
