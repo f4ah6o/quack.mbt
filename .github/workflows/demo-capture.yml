@@ -1,0 +1,29 @@
+name: Capture the two-tab demo
+
+on:
+  push:
+    branches: [docs/two-tab-recording]
+
+permissions:
+  contents: read
+
+jobs:
+  record:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.3
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: node scripts/record-demo.mjs
+      - run: |
+          python3 -m pip install Pillow==11.3.0
+          python3 scripts/compose-demo.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quack-two-tabs
+          path: test-results/quack-two-tabs.gif
+          if-no-files-found: error
