@@ -25,11 +25,14 @@ const url = `http://127.0.0.1:${http.address().port}`;
 const engines = {chromium, firefox, webkit};
 const engine = process.env.QUACK_BROWSER ?? 'chromium';
 let browser;
+
 async function sql(page, text) {
   await page.locator('#sql').fill(text);
   const previous = await page.locator('#messages li').count();
   await page.locator('#run').click();
-  await page.waitForFunction(n => document.querySelectorAll('#messages li').length > n, previous);
+  if (previous < 32) {
+    await page.waitForFunction(n => document.querySelectorAll('#messages li').length > n, previous);
+  }
   await page.locator('#run').waitFor({state: 'visible'});
   await page.waitForFunction(() => !document.querySelector('#run').disabled);
   assert.equal(await page.locator('#error').isVisible(), false, await page.locator('#error').textContent());
@@ -221,6 +224,107 @@ async function startLoopbackWsServer() {
   };
 }
 
+async function triggerAndCancelInFlight(page, queryText) {
+  await page.locator('#sql').fill(queryText);
+  await page.locator('#run').click();
+  await page.waitForFunction(() => !document.querySelector('#cancel').disabled);
+  await page.locator('#cancel').click();
+  await page.locator('#error').filter({hasText: 'INTERRUPT'}).waitFor();
+  await page.waitForFunction(() => !document.querySelector('#run').disabled);
+  assert.equal(await page.locator('#cancel').isDisabled(), true);
+  assert.match(await page.getByRole('status').textContent(), /^Connected ·/);
+  const messages = await page.locator('#messages li').allTextContents();
+  assert.ok(
+    messages.some(msg => msg.startsWith('CANCEL ') && msg.includes('SUCCESS')),
+    `expected CANCEL -> SUCCESS in #messages, got: ${JSON.stringify(messages.slice(0, 6))}`,
+  );
+  await sql(page, 'SELECT 42 AS answer');
+  assert.deepEqual(await page.locator('td').allTextContents(), ['42']);
+}
+
+async function verifyCoreBridge(page, target) {
+  const report = await page.evaluate(async coreTarget => {
+    const {loadCore, serve, serveAsync} = await import('./runtime.js');
+    const core = await loadCore(coreTarget);
+    core.reset();
+    core.run(5, 'bridge');
+    try {
+      const connReply = await serveAsync(core, core.run(0, ''));
+      core.run(4, connReply.bytes);
+
+      // op 15: inline_rows = Some(0) returns more=true with 0 inline rows, then FETCH streams batch 1.
+      const inlineZeroReq = core.run(15, 'SELECT CAST(i AS INTEGER) AS v FROM range(5000) AS t(i)');
+      const inlineZeroResp = await serveAsync(core, inlineZeroReq);
+      const initial = core.run(4, inlineZeroResp.bytes);
+      if (!initial.more || initial.rows.length !== 0) {
+        throw new Error(`Expected more=true and 0 inline rows, got more=${initial.more} rows=${initial.rows.length}`);
+      }
+      const batch1Resp = await serveAsync(core, core.run(9));
+      const batch1 = core.run(4, batch1Resp.bytes);
+      if (batch1.rows.length === 0) throw new Error('Expected non-empty FETCH batch 1');
+
+      // op 13: encode_cancel_active sends CANCEL(12) without mutating client.pending.
+      const cancel1 = core.run(13);
+      const cancel1Reply = serve(core, cancel1);
+      if (cancel1Reply.bytes[2] !== 10) throw new Error(`Expected SUCCESS(10), got ${cancel1Reply.bytes[2]}`);
+      let fetchInterrupted = false;
+      try {
+        const nextFetch = await serveAsync(core, core.run(9));
+        core.run(4, nextFetch.bytes);
+      } catch (err) {
+        fetchInterrupted = err.kind === 'INTERRUPT' && err.connected === true;
+      }
+      if (!fetchInterrupted) throw new Error('Expected INTERRUPT on FETCH after op 13 cancel');
+
+      // op 11 + op 12: stepped PREPARE yields (done=false), then op 13 cancels it cleanly.
+      const prepJob = core.startExchange(core.run(1, 'SELECT CAST(i AS INTEGER) AS v FROM range(20000) AS t(i)'));
+      const step1 = core.stepExchange(prepJob);
+      if (step1.done) throw new Error('Expected step 1 of multi-chunk PREPARE to yield');
+      const cancel2Reply = serve(core, core.run(13));
+      if (cancel2Reply.bytes[2] !== 10) throw new Error(`Expected SUCCESS(10), got ${cancel2Reply.bytes[2]}`);
+      const step2 = core.stepExchange(prepJob);
+      if (!step2.done) throw new Error('Expected step 2 after cancel to finish');
+      let prepInterrupted = false;
+      try {
+        core.run(4, step2.bytes);
+      } catch (err) {
+        prepInterrupted = err.kind === 'INTERRUPT' && err.connected === true;
+      }
+      if (!prepInterrupted) throw new Error('Expected INTERRUPT on stepped PREPARE after cancel');
+
+      // op 14: server_stats JSON exposes expected counters.
+      const stats = core.run(14);
+      const expectedKeys = [
+        'active_sessions',
+        'active_streams',
+        'buffered_bytes',
+        'peak_buffered_bytes',
+        'retained_batches',
+        'peak_retained_batches',
+        'backpressure_rejections',
+        'cancelled_queries',
+        'expired_sessions',
+        'expired_streams',
+      ];
+      for (const key of expectedKeys) {
+        if (typeof stats[key] !== 'number') {
+          throw new Error(`Missing or non-numeric server stat: ${key}=${stats[key]}`);
+        }
+      }
+      if (stats.cancelled_queries !== 2 || stats.active_streams !== 0 || stats.buffered_bytes !== 0) {
+        throw new Error(`Unexpected stats after cancels: ${JSON.stringify(stats)}`);
+      }
+      return stats;
+    } finally {
+      core.run(8);
+      core.reset();
+    }
+  }, target);
+  assert.equal(report.cancelled_queries, 2);
+  assert.equal(report.active_streams, 0);
+  assert.equal(report.buffered_bytes, 0);
+}
+
 try {
   browser = await engines[engine].launch(process.env.QUACK_CHROMIUM ? {
     executablePath: process.env.QUACK_CHROMIUM,
@@ -249,6 +353,20 @@ try {
       }
     }
   } else {
+    {
+      const ctx = await browser.newContext();
+      try {
+        const page = await ctx.newPage();
+        await page.goto(url);
+        for (const target of ['js', 'wasm-gc']) {
+          await verifyCoreBridge(page, target);
+        }
+        console.log(JSON.stringify({engine, test: 'core-bridge-ops-11..15', result: 'PASS'}));
+      } finally {
+        await ctx.close();
+      }
+    }
+
     for (const server of ['js', 'wasm-gc']) {
       for (const client of ['js', 'wasm-gc']) {
         const ctx = await browser.newContext();
@@ -270,6 +388,16 @@ try {
           await sql(guest, 'SELECT * FROM items ORDER BY id');
           assert.deepEqual(await guest.locator('td').allTextContents(), ['1', 'duck', '2', 'NULL', '3', '鴨']);
           assert.deepEqual(await guest.locator('th small').allTextContents(), ['Integer', 'Varchar']);
+
+          await sql(guest, 'SELECT CAST(i AS INTEGER) AS v FROM range(20000) AS t(i)');
+          assert.equal(await guest.locator('#result caption').textContent(), 'Showing the first 1,000 of 20000 rows');
+          assert.equal(await guest.locator('#result tbody tr').count(), 1000);
+          const streamMessages = await guest.locator('#messages li').allTextContents();
+          assert.ok(
+            streamMessages.some(msg => msg.startsWith('FETCH ') && msg.includes('FETCHED')),
+            `expected FETCH frames in #messages, got: ${JSON.stringify(streamMessages.slice(0, 8))}`,
+          );
+
           const metrics = await guest.locator('#metrics').textContent();
           await guest.click('#disconnect');
           await guest.getByRole('status', {name: ''}).filter({hasText: 'Disconnected'}).waitFor();
@@ -283,6 +411,37 @@ try {
             scenarioMs: +(performance.now() - start).toFixed(2)}));
         } finally {
           await ctx.close();
+        }
+
+        // Stepped multi-chunk PREPARE cancellation + mid-query host reload
+        const cancelCtx = await browser.newContext();
+        try {
+          const host = await cancelCtx.newPage();
+          const guest = await cancelCtx.newPage();
+          await host.goto(`${url}/?stepDelayMs=40`);
+          await guest.goto(url);
+          await host.selectOption('#mode', 'server');
+          await host.selectOption('#target', server);
+          await host.click('#connect');
+          await host.getByRole('status').filter({hasText: 'Serving room'}).waitFor();
+          await guest.selectOption('#mode', 'client');
+          await guest.selectOption('#target', client);
+          await guest.click('#connect');
+          await guest.getByRole('status').filter({hasText: 'Connected ·'}).waitFor();
+
+          await triggerAndCancelInFlight(guest, 'SELECT CAST(i AS INTEGER) AS v FROM range(40000) AS t(i)');
+
+          // Host reload mid-query settles pending request and reports Peer disconnected.
+          await guest.locator('#sql').fill('SELECT CAST(i AS INTEGER) AS v FROM range(40000) AS t(i)');
+          await guest.locator('#run').click();
+          await guest.waitForFunction(() => !document.querySelector('#cancel').disabled);
+          await host.reload();
+          await guest.locator('#error').filter({hasText: 'Peer disconnected'}).waitFor();
+          await guest.getByRole('status').filter({hasText: 'Disconnected'}).waitFor();
+          assert.equal(await guest.locator('#cancel').isDisabled(), true);
+          console.log(JSON.stringify({engine, server, client, test: 'stepped-cancel-and-reload', result: 'PASS'}));
+        } finally {
+          await cancelCtx.close();
         }
       }
     }
@@ -354,6 +513,51 @@ try {
       assert.ok(wsBackend.metrics.qmuxWindowUpdates > 0, 'expected QMux WINDOW_UPDATE flow control');
     } finally {
       await wsBackend.close();
+    }
+
+    const workerCancelCtx = await browser.newContext();
+    try {
+      const page = await workerCancelCtx.newPage();
+      await page.goto(`${url}/?stepDelayMs=40`);
+      const shared = await page.evaluate(() => typeof SharedWorker === 'function');
+      await page.selectOption('#mode', 'worker');
+      await page.selectOption('#target', 'js');
+      if (shared) {
+        await page.selectOption('#worker-target', 'wasm-gc');
+      }
+      await page.click('#connect');
+      await page.getByRole('status').filter({
+        hasText: shared ? 'Connected · SharedWorker' : 'Connected · Local MessagePort',
+      }).waitFor();
+      await triggerAndCancelInFlight(page, 'SELECT CAST(i AS INTEGER) AS v FROM range(40000) AS t(i)');
+      console.log(JSON.stringify({
+        engine,
+        transport: shared ? 'SharedWorker' : 'MessagePort fallback',
+        test: 'in-flight-cancel',
+        result: 'PASS',
+      }));
+    } finally {
+      await workerCancelCtx.close();
+    }
+
+    const localCtx = await browser.newContext();
+    try {
+      const page = await localCtx.newPage();
+      await page.goto(`${url}/?stepDelayMs=40`);
+      await page.selectOption('#mode', 'local');
+      await page.selectOption('#target', 'wasm-gc');
+      await page.click('#connect');
+      await page.getByRole('status').filter({hasText: 'Connected · Local MessagePort'}).waitFor();
+      await triggerAndCancelInFlight(page, 'SELECT CAST(i AS INTEGER) AS v FROM range(40000) AS t(i)');
+      console.log(JSON.stringify({
+        engine,
+        transport: 'Local MessagePort',
+        target: 'wasm-gc',
+        test: 'in-flight-cancel',
+        result: 'PASS',
+      }));
+    } finally {
+      await localCtx.close();
     }
   }
 } finally {

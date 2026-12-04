@@ -1,4 +1,4 @@
-import {limit, serve} from './runtime.js';
+import {limit, serve, serveAsync} from './runtime.js';
 
 const timeoutMs = 5000;
 const leaseMs = 35000;
@@ -9,25 +9,44 @@ function validRequest(message) {
     message.bytes instanceof Uint8Array && message.bytes.length <= limit;
 }
 
-export function attachPort(port, core) {
-  let last = 0;
-  port.onmessage = ({data}) => {
-    if (!data || !validRequest(data) || data.seq <= last) return;
-    last = data.seq;
+export function attachPort(port, core, {stepDelayMs = 0} = {}) {
+  let lastRequest = 0;
+  let lastCancel = 0;
+  let closed = false;
+  port.onmessage = async ({data}) => {
+    if (closed || !data || !validRequest(data)) return;
+    if (data.cancel === true) {
+      if (data.seq <= lastCancel) return;
+      lastCancel = data.seq;
+      try {
+        const result = serve(core, data.bytes);
+        if (!closed) port.postMessage({cancel: true, seq: data.seq, ...result});
+      } catch (error) {
+        if (!closed) port.postMessage({cancel: true, seq: data.seq, error: error.message});
+      }
+      return;
+    }
+    if (data.seq <= lastRequest) return;
+    lastRequest = data.seq;
     try {
-      port.postMessage({seq: last, ...serve(core, data.bytes)});
+      const result = await serveAsync(core, data.bytes, {stepDelayMs});
+      if (!closed) port.postMessage({seq: data.seq, ...result});
     } catch (error) {
-      port.postMessage({seq: last, error: error.message});
+      if (!closed) port.postMessage({seq: data.seq, error: error.message});
     }
   };
   port.start();
-  return () => port.close();
+  return () => {
+    closed = true;
+    port.close();
+  };
 }
 
-export function startTabServer(room, core) {
+export function startTabServer(room, core, {stepDelayMs = 0} = {}) {
   const channel = new BroadcastChannel(`quack-v3:${room}`);
   const id = crypto.randomUUID();
   const peers = new Map();
+  let stopped = false;
   const sweep = () => {
     const now = performance.now();
     for (const [key, peer] of peers) {
@@ -36,27 +55,46 @@ export function startTabServer(room, core) {
     core.run(7);
   };
   const timer = setInterval(sweep, 1000);
-  channel.onmessage = ({data}) => {
-    if (!data || typeof data.from !== 'string' || data.from.length > 40 || data.from === id) return;
+  channel.onmessage = async ({data}) => {
+    if (stopped || !data || typeof data.from !== 'string' || data.from.length > 40 || data.from === id) return;
     if (data.kind === 'discover') {
       if (!peers.has(data.from) && peers.size >= peerLimit) return;
-      if (!peers.has(data.from)) peers.set(data.from, {seen: performance.now(), last: 0});
+      if (!peers.has(data.from)) peers.set(data.from, {seen: performance.now(), last: 0, lastCancel: 0});
       channel.postMessage({kind: 'offer', from: id, to: data.from});
       return;
     }
     const peer = peers.get(data.from);
-    if (data.kind !== 'request' || data.to !== id || !peer ||
-        performance.now() - peer.seen > leaseMs || !validRequest(data) || data.seq <= peer.last) return;
+    const now = performance.now();
+    if (data.to !== id || !peer || now - peer.seen > leaseMs || !validRequest(data)) return;
+    if (data.kind === 'cancel') {
+      if (data.seq <= peer.lastCancel) return;
+      peer.lastCancel = data.seq;
+      peer.seen = now;
+      const reply = {kind: 'reply', cancel: true, from: id, to: data.from, seq: data.seq};
+      try {
+        channel.postMessage({...reply, ...serve(core, data.bytes)});
+      } catch (error) {
+        if (!stopped) channel.postMessage({...reply, error: error.message});
+      }
+      return;
+    }
+    if (data.kind !== 'request' || data.seq <= peer.last) return;
     peer.last = data.seq;
-    peer.seen = performance.now();
+    peer.seen = now;
     const reply = {kind: 'reply', from: id, to: data.from, seq: data.seq};
     try {
-      channel.postMessage({...reply, ...serve(core, data.bytes)});
+      const result = await serveAsync(core, data.bytes, {stepDelayMs});
+      if (stopped) return;
+      const activePeer = peers.get(data.from);
+      if (activePeer) activePeer.seen = performance.now();
+      channel.postMessage({...reply, ...result});
     } catch (error) {
-      channel.postMessage({...reply, error: error.message});
+      if (!stopped) channel.postMessage({...reply, error: error.message});
     }
   };
   return () => {
+    if (stopped) return;
+    stopped = true;
     channel.postMessage({kind: 'closing', from: id});
     clearInterval(timer);
     channel.close();
@@ -68,69 +106,89 @@ export function connectTransport(port, {broadcast = false, onLost = () => {}} = 
   const id = crypto.randomUUID();
   let peer = null;
   let pending = null;
+  let pendingCancel = null;
   let sequence = 0;
+  let cancelSequence = 0;
   let closed = false;
-  const settle = (error, value) => {
-    if (!pending) return;
-    const {resolve, reject, timer} = pending;
-    clearTimeout(timer);
-    pending = null;
-    if (error) reject(error);
-    else resolve(value);
+
+  const settleSlot = (slot, error, value) => {
+    const entry = slot === 'cancel' ? pendingCancel : pending;
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    if (slot === 'cancel') pendingCancel = null;
+    else pending = null;
+    if (error) entry.reject(error);
+    else entry.resolve(value);
   };
-  const close = () => {
+
+  const close = (reason = new Error('Transport closed')) => {
     if (closed) return;
     closed = true;
-    settle(new Error('Transport closed'));
+    settleSlot('request', reason);
+    settleSlot('cancel', reason);
     port.close();
   };
-  const wait = (send, seq) => {
-    if (closed || pending) throw new Error('Transport unavailable');
+
+  const wait = (slot, send, seq) => {
+    const activeEntry = slot === 'cancel' ? pendingCancel : pending;
+    if (closed || activeEntry) throw new Error('Transport unavailable');
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
-        settle(new Error('Peer response timed out'));
-        close();
+        settleSlot(slot, new Error('Peer response timed out'));
+        close(new Error('Peer disconnected'));
         onLost();
       }, timeoutMs);
-      pending = {resolve, reject, timer, seq};
+      const entry = {resolve, reject, timer, seq};
+      if (slot === 'cancel') pendingCancel = entry;
+      else pending = entry;
       try {
         port.postMessage(send);
       } catch (error) {
-        settle(error);
+        settleSlot(slot, error);
       }
     });
   };
+
   port.onmessage = ({data}) => {
     if (!data) return;
     if (broadcast) {
       if (data.kind === 'closing' && data.from === peer) {
-        close();
+        close(new Error('Peer disconnected'));
         onLost();
         return;
       }
       if (data.to !== id) return;
       if (data.kind === 'offer' && !peer && pending?.seq === 0) {
         peer = data.from;
-        settle(null);
+        settleSlot('request', null);
         return;
       }
       if (data.from !== peer || data.kind !== 'reply') return;
     }
-    if (!pending || data.seq !== pending.seq) return;
+    const slot = data.cancel ? 'cancel' : 'request';
+    const entry = slot === 'cancel' ? pendingCancel : pending;
+    if (!entry || data.seq !== entry.seq) return;
     if (data.error) {
-      settle(new Error(data.error));
+      settleSlot(slot, new Error(data.error));
     } else if (data.bytes instanceof Uint8Array && data.bytes.length <= limit) {
-      settle(null, data);
+      settleSlot(slot, null, data);
     }
   };
   port.start?.();
   return {
-    ready: broadcast ? wait({kind: 'discover', from: id}, 0) : Promise.resolve(),
+    ready: broadcast ? wait('request', {kind: 'discover', from: id}, 0) : Promise.resolve(),
     exchange(bytes) {
       const seq = ++sequence;
-      return wait({kind: 'request', from: id, to: peer, seq, bytes}, seq);
+      const send = broadcast ? {kind: 'request', from: id, to: peer, seq, bytes} : {seq, bytes};
+      return wait('request', send, seq);
     },
-    close,
+    cancel(bytes) {
+      if (broadcast && !peer) return Promise.reject(new Error('Transport unavailable'));
+      const seq = ++cancelSequence;
+      const send = broadcast ? {kind: 'cancel', from: id, to: peer, seq, bytes} : {cancel: true, seq, bytes};
+      return wait('cancel', send, seq);
+    },
+    close: () => close(),
   };
 }
 
