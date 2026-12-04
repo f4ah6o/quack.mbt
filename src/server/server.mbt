@@ -11,7 +11,8 @@ priv struct Stream {
 priv struct Session {
   lease_ms : Int64
   mut last_seen : Int64
-  mut last_query : UInt64?
+  mut active_query_id : @codec.QueryId?
+  mut abort_error : String?
   mut stream : Stream?
 }
 
@@ -89,7 +90,8 @@ fn Server::handle(
     self.sessions[id] = {
       lease_ms: connect.heartbeat.reinterpret_as_int64() * 1000L,
       last_seen: now_ms,
-      last_query: None,
+      active_query_id: None,
+      abort_error: None,
       stream: None,
     }
     return response(
@@ -108,14 +110,8 @@ fn Server::handle(
   session.last_seen = now_ms
   match request.body {
     Prepare(sql, id, inline_rows) => {
-      if request.query is Some(query) {
-        if session.last_query is Some(last) && query <= last {
-          return failure(
-            "Not implemented", "replayed or out-of-order client query id",
-          )
-        }
-        session.last_query = Some(query)
-      }
+      session.active_query_id = Some(id)
+      session.abort_error = None
       session.stream = None
       let result = @backend.execute(self.db, sql) catch {
         @backend.Sql(message) => return failure("Invalid Input", message)
@@ -123,10 +119,22 @@ fn Server::handle(
           return failure("Not implemented", message)
         @backend.Limit(message) => return failure("Out of Memory", message)
       }
-      let inline_count = if inline_rows == Some(0UL) || result.chunks.is_empty() {
-        0
-      } else {
-        1
+      let inline_count = match inline_rows {
+        Some(0UL) => 0
+        Some(limit) => {
+          let mut count = 0
+          let mut inlined_rows = 0UL
+          while count < result.chunks.length() && inlined_rows < limit {
+            inlined_rows += result.chunks[count].rows.to_uint64()
+            count += 1
+          }
+          count
+        }
+        None => if result.chunks.is_empty() { 0 } else { 1 }
+      }
+      let chunks = []
+      for i in 0..<inline_count {
+        chunks.push(result.chunks[i])
       }
       let remaining = []
       for i in inline_count..<result.chunks.length() {
@@ -142,18 +150,22 @@ fn Server::handle(
           acknowledged: 0,
         })
       }
-      let chunks = if inline_count == 0 { [] } else { [result.chunks[0]] }
       response(Prepared({ ..result, chunks, more, }, id))
     }
     Fetch(id, index, ack) => fetch(session, id, index, ack)
-    Cancel(id) =>
-      if session.stream is Some(stream) &&
-        (id == stream.id || id == { upper: 0L, lower: 0UL, }) {
-        session.stream = None
-        response(Success)
+    Cancel(id) => {
+      let is_wildcard = id == { upper: 0L, lower: 0UL, }
+      if !is_wildcard && session.active_query_id != Some(id) {
+        failure("Invalid Input", "Attempted to cancel a different query")
       } else {
-        failure("Invalid Input", "No matching active result")
+        session.stream = None
+        if session.active_query_id is Some(_) {
+          session.abort_error = Some("Interrupted: query was cancelled")
+        }
+        response(Success)
       }
+    }
+    Ack(_) => response(Success)
     Heartbeat => response(Success)
     Disconnect => {
       self.sessions.remove(request.connection)
@@ -170,33 +182,40 @@ fn fetch(
   index : UInt64,
   ack : UInt64,
 ) -> @codec.Message {
+  if session.stream is None &&
+    session.active_query_id == Some(id) &&
+    session.abort_error is Some(msg) {
+    return failure("Interrupt", msg)
+  }
   guard session.stream is Some(stream) && stream.id == id else {
     return failure("Invalid Input", "Result has been closed")
   }
-  if index == 0UL ||
-    index > (stream.last_sent + 1).to_uint64() ||
-    ack >= index ||
-    ack > stream.last_sent.to_uint64() ||
-    ack < stream.acknowledged.to_uint64() {
-    return failure(
-      "Invalid Input", "Invalid sequential FETCH index or acknowledgment",
-    )
+  if index == 0UL {
+    return failure("Invalid Input", "FETCH_REQUEST is missing its batch index")
   }
-  for i in stream.acknowledged..<ack.to_int() {
-    stream.chunks[i] = None
+  let total_batches = stream.chunks.length().to_uint64()
+  let ack_limit = if ack > total_batches {
+    stream.chunks.length()
+  } else {
+    ack.to_int()
   }
-  stream.acknowledged = ack.to_int()
-  let offset = index.to_int() - 1
-  if offset == stream.chunks.length() {
+  if ack_limit > stream.acknowledged {
+    for i in stream.acknowledged..<ack_limit {
+      stream.chunks[i] = None
+    }
+    stream.acknowledged = ack_limit
+  }
+  if index > total_batches {
     return response(
       Fetched({
         types: [],
         chunks: [],
         index: None,
-        total: Some(offset.to_uint64()),
+        total: Some(total_batches),
       }),
     )
   }
+  let offset = (index - 1UL).to_int()
   guard stream.chunks[offset] is Some(chunk) else {
     return failure(
       "Invalid Input", "Result batch has already been acknowledged",

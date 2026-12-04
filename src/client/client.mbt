@@ -99,9 +99,30 @@ pub fn Client::query(
 }
 
 ///|
+pub fn Client::fetch_batch(
+  self : Client,
+  index : UInt64,
+  ack : UInt64,
+) -> Bytes raise {
+  guard self.cursor is Some(cursor) else { raise State("no active result") }
+  if index == 0UL || ack >= index {
+    raise State("invalid batch index or acknowledgment")
+  }
+  self.start(Fetch(cursor.query_id, index, ack))
+}
+
+///|
 pub fn Client::fetch(self : Client) -> Bytes raise {
   guard self.cursor is Some(cursor) else { raise State("no active result") }
-  self.start(Fetch(cursor.query_id, cursor.next, cursor.next - 1UL))
+  self.fetch_batch(cursor.next, cursor.next - 1UL)
+}
+
+///|
+pub fn Client::ack(self : Client, id : @codec.QueryId) -> Bytes raise {
+  if !self.connected() {
+    raise State("connection required")
+  }
+  self.start(Ack(id))
 }
 
 ///|
@@ -166,10 +187,13 @@ pub fn Client::receive(
       }
       Some(result)
     }
-    (Fetch(_, index, _), Fetched(batch)) => {
+    (Fetch(_, requested_index, _), Fetched(batch)) => {
       guard self.cursor is Some(cursor) else { raise State("no active result") }
       if batch.chunks.is_empty() {
-        if batch.total != Some(index - 1UL) || batch.index is Some(_) {
+        guard batch.index is None &&
+          batch.total is Some(total) &&
+          requested_index > total &&
+          total == cursor.next - 1UL else {
           self.reset()
           raise State("invalid terminal batch count")
         }
@@ -181,14 +205,14 @@ pub fn Client::receive(
           more: false,
         })
       } else {
-        if batch.index != Some(index) ||
+        if batch.index != Some(requested_index) ||
           batch.total is Some(_) ||
           batch.types != cursor.types ||
-          index == 0xfffffffffffffffeUL {
+          requested_index >= 0xfffffffffffffffeUL {
           self.reset()
           raise State("out-of-order batch or schema mismatch")
         }
-        cursor.next = index + 1UL
+        cursor.next = cursor.next.max(requested_index + 1UL)
         Some({
           types: cursor.types.copy(),
           names: cursor.names.copy(),
@@ -201,6 +225,7 @@ pub fn Client::receive(
       self.cursor = None
       None
     }
+    (Ack(_), Success) => None
     (Disconnect, Success) => {
       self.reset()
       None
