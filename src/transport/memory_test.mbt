@@ -714,3 +714,107 @@ test "LIST, STRUCT, and MAP SQL execution, DDL, deferred FETCH, and refusals ove
   @debug.assert_eq(ok_after.chunks[0].columns, [[@codec.Signed(42L)]])
   ignore(@transport.exchange_memory(c, s, c.disconnect(), 13L))
 }
+
+///|
+test "SEQUENCE_VECTOR and DICTIONARY_VECTOR SQL execution and deferred FETCH over Quack bytes" {
+  let c = @client.Client::new()
+  let s = @server.Server::new("secret", () => "local-session")
+  ignore(@transport.exchange_memory(c, s, c.connect("secret"), 0L))
+
+  // Inline SQL queries exercising signed integer sequences and low-cardinality dictionaries (scalar + nested).
+  let seq_res = @transport.exchange_memory(
+    c,
+    s,
+    c.query(
+      "SELECT (i - 5)::TINYINT AS t, (100 - i * 3)::SMALLINT AS s, (i * 10)::INTEGER AS n, i::BIGINT AS b FROM range(10) AS r(i)",
+    ),
+    1L,
+  ).unwrap()
+  @debug.assert_eq(seq_res.types, [
+    @codec.TinyInt,
+    @codec.SmallInt,
+    @codec.Integer,
+    @codec.BigInt,
+  ])
+  assert_eq(seq_res.chunks[0].rows, 10)
+  @debug.assert_eq(seq_res.chunks[0].columns[0][0], @codec.Signed(-5L))
+  @debug.assert_eq(seq_res.chunks[0].columns[0][9], @codec.Signed(4L))
+  @debug.assert_eq(seq_res.chunks[0].columns[1][0], @codec.Signed(100L))
+  @debug.assert_eq(seq_res.chunks[0].columns[1][9], @codec.Signed(73L))
+  @debug.assert_eq(seq_res.chunks[0].columns[2][0], @codec.Signed(0L))
+  @debug.assert_eq(seq_res.chunks[0].columns[2][9], @codec.Signed(90L))
+  @debug.assert_eq(seq_res.chunks[0].columns[3][0], @codec.Signed(0L))
+  @debug.assert_eq(seq_res.chunks[0].columns[3][9], @codec.Signed(9L))
+
+  let dict_res = @transport.exchange_memory(
+    c,
+    s,
+    c.query(
+      "SELECT CASE WHEN i % 3 = 0 THEN NULL WHEN i % 3 = 1 THEN 'alpha' ELSE 'beta' END AS txt, CASE WHEN i % 2 = 0 THEN 12.34::DECIMAL(4, 2) ELSE (-5.67)::DECIMAL(4, 2) END AS dec, CASE WHEN i % 2 = 0 THEN [1, 2] ELSE [3] END AS lst, CASE WHEN i % 2 = 0 THEN {'k': 'v'} ELSE NULL::STRUCT(k VARCHAR) END AS st, CASE WHEN i % 2 = 0 THEN MAP(['k'], [1]) ELSE NULL::MAP(VARCHAR, INTEGER) END AS mp FROM range(12) AS r(i)",
+    ),
+    2L,
+  ).unwrap()
+  assert_eq(dict_res.chunks[0].rows, 12)
+  @debug.assert_eq(dict_res.chunks[0].columns[0][0], @codec.Null)
+  @debug.assert_eq(dict_res.chunks[0].columns[0][1], @codec.Text("alpha"))
+  @debug.assert_eq(dict_res.chunks[0].columns[0][2], @codec.Text("beta"))
+  @debug.assert_eq(
+    dict_res.chunks[0].columns[1][11],
+    @codec.Decimal(-1L, (-567L).reinterpret_as_uint64()),
+  )
+  @debug.assert_eq(
+    dict_res.chunks[0].columns[2][10],
+    @codec.List([@codec.Signed(1L), @codec.Signed(2L)]),
+  )
+  @debug.assert_eq(
+    dict_res.chunks[0].columns[2][11],
+    @codec.List([@codec.Signed(3L)]),
+  )
+  @debug.assert_eq(
+    dict_res.chunks[0].columns[3][10],
+    @codec.Struct([@codec.Text("v")]),
+  )
+  @debug.assert_eq(dict_res.chunks[0].columns[3][11], @codec.Null)
+  @debug.assert_eq(
+    dict_res.chunks[0].columns[4][10],
+    @codec.Map([(@codec.Text("k"), @codec.Signed(1L))]),
+  )
+  @debug.assert_eq(dict_res.chunks[0].columns[4][11], @codec.Null)
+
+  // Deferred FETCH across 2050 rows with sequence + dictionary columns.
+  let deferred = @transport.exchange_memory(
+    c,
+    s,
+    c.query(
+      "SELECT i AS seq_col, CASE WHEN i % 2 = 0 THEN 'even' ELSE 'odd' END AS dict_col, CASE WHEN i % 2 = 0 THEN [10, 20] ELSE [30] END AS dict_lst FROM range(2050) AS r(i)",
+      inline_rows=Some(0UL),
+    ),
+    3L,
+  ).unwrap()
+  assert_true(deferred.more)
+  let b1 = @transport.exchange_memory(c, s, c.fetch(), 4L).unwrap()
+  assert_eq(b1.chunks[0].rows, 2048)
+  @debug.assert_eq(b1.chunks[0].columns[0][2047], @codec.Signed(2047L))
+  @debug.assert_eq(b1.chunks[0].columns[1][2047], @codec.Text("odd"))
+  @debug.assert_eq(
+    b1.chunks[0].columns[2][2047],
+    @codec.List([@codec.Signed(30L)]),
+  )
+  let b2 = @transport.exchange_memory(c, s, c.fetch(), 5L).unwrap()
+  assert_eq(b2.chunks[0].rows, 2)
+  @debug.assert_eq(b2.chunks[0].columns[0], [
+    @codec.Signed(2048L),
+    @codec.Signed(2049L),
+  ])
+  @debug.assert_eq(b2.chunks[0].columns[1], [
+    @codec.Text("even"),
+    @codec.Text("odd"),
+  ])
+  @debug.assert_eq(b2.chunks[0].columns[2], [
+    @codec.List([@codec.Signed(10L), @codec.Signed(20L)]),
+    @codec.List([@codec.Signed(30L)]),
+  ])
+  let term = @transport.exchange_memory(c, s, c.fetch(), 6L).unwrap()
+  assert_false(term.more)
+  ignore(@transport.exchange_memory(c, s, c.disconnect(), 7L))
+}

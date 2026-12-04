@@ -591,33 +591,165 @@ fn list_child_type(typ : Type) -> Type {
 }
 
 ///|
-fn Reader::read_vector(
+fn weight_at(row_weights : Array[Int32]?, i : Int32, scale : Int32) -> Int64 {
+  match row_weights {
+    Some(weights) => weights[i].to_int64()
+    None => scale.to_int64()
+  }
+}
+
+///|
+fn consume_vector_budget(
+  rows : Int32,
+  remaining : Ref[Int32],
+  scale : Int32,
+  row_weights : Array[Int32]?,
+) -> Int64 raise WireError {
+  let total_weight : Int64 = match row_weights {
+    Some(weights) => {
+      let mut sum = 0L
+      for w in weights {
+        sum += w.to_int64()
+      }
+      sum
+    }
+    None => rows.to_int64() * scale.to_int64()
+  }
+  let charge = if rows.to_int64() > total_weight {
+    rows.to_int64()
+  } else {
+    total_weight
+  }
+  if charge > remaining.val.to_int64() {
+    raise Limit("result exceeds cell budget")
+  }
+  remaining.val -= charge.to_int()
+  total_weight
+}
+
+///|
+fn sequence_bounds(typ : Type) -> (Int64, Int64)? {
+  match typ {
+    TinyInt => Some((-128L, 127L))
+    SmallInt => Some((-32768L, 32767L))
+    Integer => Some((-2147483648L, 2147483647L))
+    BigInt => Some((-9223372036854775808L, 9223372036854775807L))
+    _ => None
+  }
+}
+
+///|
+fn Reader::read_sequence(
+  self : Reader,
+  typ : Type,
+  rows : Int32,
+) -> Array[Value] raise WireError {
+  guard sequence_bounds(typ) is Some((min_val, max_val)) else {
+    raise Malformed(
+      "SEQUENCE_VECTOR is only supported for signed integer types",
+    )
+  }
+  self.field(91)
+  let seq_start = self.sleb()
+  self.field(92)
+  let seq_increment = self.sleb()
+  self.field(end_object)
+  if seq_start < min_val ||
+    seq_start > max_val ||
+    seq_increment < min_val ||
+    seq_increment > max_val {
+    raise Malformed("SEQUENCE_VECTOR value out of range")
+  }
+  let values : Array[Value] = []
+  if rows > 0 {
+    let min_big = @bigint.BigInt::from_int64(min_val)
+    let max_big = @bigint.BigInt::from_int64(max_val)
+    let inc_big = @bigint.BigInt::from_int64(seq_increment)
+    let mut cur = @bigint.BigInt::from_int64(seq_start)
+    for i in 0..<rows {
+      if i > 0 {
+        cur = cur + inc_big
+      }
+      if cur < min_big || cur > max_big {
+        raise Malformed("SEQUENCE_VECTOR value out of range")
+      }
+      values.push(Signed(cur.to_int64()))
+    }
+  }
+  values
+}
+
+///|
+fn Reader::read_dictionary(
   self : Reader,
   typ : Type,
   rows : Int32,
   remaining : Ref[Int32],
   depth : Int32,
   scale : Int32,
+  row_weights : Array[Int32]?,
 ) -> Array[Value] raise WireError {
-  if depth > max_nesting_depth {
-    raise Limit("vector nesting exceeds limit")
+  self.field(91)
+  let sel_bytes = self.blob()
+  if sel_bytes.length() != rows * 4 {
+    raise Malformed("incorrect dictionary selection vector size")
   }
-  if typ is Decimal(dec_width, dec_scale) {
-    validate_decimal(dec_width, dec_scale)
+  self.field(92)
+  let dict_count = self.count(max_cells)
+  let sel = Array::make(rows, 0)
+  let dict_limit = dict_count.to_uint64()
+  for i in 0..<rows {
+    let base = i * 4
+    let idx = sel_bytes[base].to_uint64() |
+      (sel_bytes[base + 1].to_uint64() << 8) |
+      (sel_bytes[base + 2].to_uint64() << 16) |
+      (sel_bytes[base + 3].to_uint64() << 24)
+    if idx >= dict_limit {
+      raise Malformed("dictionary selection index out of range")
+    }
+    sel[i] = idx.to_int()
   }
-  let expanded = rows.to_int64() * scale.to_int64()
-  if expanded > remaining.val.to_int64() {
+  let dict_weights_64 : Array[Int64] = Array::make(dict_count, 0L)
+  let cap = (max_cells + 1).to_int64()
+  for i in 0..<rows {
+    let slot = sel[i]
+    let next = dict_weights_64[slot] + weight_at(row_weights, i, scale)
+    dict_weights_64[slot] = if next > cap { cap } else { next }
+  }
+  let mut unref = 0
+  let dict_weights = Array::make(dict_count, 0)
+  for j in 0..<dict_count {
+    let w = dict_weights_64[j]
+    if w == 0L {
+      unref += 1
+    }
+    dict_weights[j] = w.to_int()
+  }
+  if unref > remaining.val {
     raise Limit("result exceeds cell budget")
   }
-  remaining.val -= expanded.to_int()
-  let encoding = self.optional_index(90, 0UL)
-  // A constant vector reuses the flat payload in the same object.
-  let count = match encoding {
-    0UL => rows
-    2UL if rows > 0 => 1
-    _ => raise Unsupported("vector encoding \{encoding}")
-  }
-  let child_scale = if encoding == 2UL { expanded.to_int() } else { scale }
+  remaining.val -= unref
+  let dict_values = self.read_flat_payload(
+    typ,
+    dict_count,
+    remaining,
+    depth,
+    1,
+    Some(dict_weights),
+  )
+  Array::makei(rows, i => dict_values[sel[i]])
+}
+
+///|
+fn Reader::read_flat_payload(
+  self : Reader,
+  typ : Type,
+  count : Int32,
+  remaining : Ref[Int32],
+  depth : Int32,
+  scale : Int32,
+  row_weights : Array[Int32]?,
+) -> Array[Value] raise WireError {
   self.field(100)
   let mask = if self.bool() {
     self.field(101)
@@ -649,7 +781,14 @@ fn Reader::read_vector(
       let child_columns = []
       for field in fields {
         child_columns.push(
-          self.read_vector(field.1, count, remaining, depth + 1, child_scale),
+          self.read_vector(
+            field.1,
+            count,
+            remaining,
+            depth + 1,
+            scale,
+            row_weights,
+          ),
         )
       }
       for i in 0..<count {
@@ -665,8 +804,7 @@ fn Reader::read_vector(
     List(_) | Map(_, _) => {
       self.field(104)
       let list_size = self.count(max_cells)
-      if list_size.to_int64() * child_scale.to_int64() >
-        remaining.val.to_int64() {
+      if list_size > remaining.val {
         raise Limit("result exceeds cell budget")
       }
       self.field(105)
@@ -688,9 +826,9 @@ fn Reader::read_vector(
             raise Malformed("list entry out of range")
           }
           let len = length.to_int()
-          total_slice_elements += len.to_int64()
-          if total_slice_elements * child_scale.to_int64() >
-            remaining.val.to_int64() {
+          let w = weight_at(row_weights, i, scale)
+          total_slice_elements += w * len.to_int64()
+          if total_slice_elements > remaining.val.to_int64() {
             raise Limit("result exceeds cell budget")
           }
           entries.push((offset.to_int(), len))
@@ -698,37 +836,38 @@ fn Reader::read_vector(
           entries.push((0, 0))
         }
       }
-      let next_scale = if list_size == 0 {
-        child_scale
+      let child_weights = if list_size == 0 {
+        []
       } else {
-        let diff = Array::make(list_size + 1, 0)
+        let diff : Array[Int64] = Array::make(list_size + 1, 0L)
         for i in 0..<count {
           if valid(i) {
             let (off, len) = entries[i]
-            if len > 0 {
-              diff[off] += 1
-              diff[off + len] -= 1
+            let w = weight_at(row_weights, i, scale)
+            if len > 0 && w > 0L {
+              diff[off] += w
+              diff[off + len] -= w
             }
           }
         }
-        let mut cur = 0
-        let mut max_ref = 0
+        let weights = Array::make(list_size, 0)
+        let mut cur = 0L
+        let cap = (max_cells + 1).to_int64()
         for j in 0..<list_size {
           cur += diff[j]
-          if cur > max_ref {
-            max_ref = cur
+          if cur > cap {
+            raise Limit("result exceeds cell budget")
           }
+          weights[j] = cur.to_int()
         }
-        let mult = if max_ref > 1 { max_ref } else { 1 }
-        let scaled = child_scale.to_int64() * mult.to_int64()
-        if scaled > (max_cells + 1).to_int64() {
-          max_cells + 1
-        } else {
-          scaled.to_int()
-        }
+        weights
       }
-      if list_size > 0 &&
-        list_size.to_int64() * next_scale.to_int64() > remaining.val.to_int64() {
+      let max_charge = if list_size.to_int64() > total_slice_elements {
+        list_size.to_int64()
+      } else {
+        total_slice_elements
+      }
+      if max_charge > remaining.val.to_int64() {
         raise Limit("result exceeds cell budget")
       }
       self.field(106)
@@ -737,7 +876,8 @@ fn Reader::read_vector(
         list_size,
         remaining,
         depth + 1,
-        next_scale,
+        1,
+        Some(child_weights),
       )
       for i in 0..<count {
         if !valid(i) {
@@ -821,10 +961,46 @@ fn Reader::read_vector(
     }
   }
   self.field(end_object)
-  if encoding == 2UL {
-    Array::make(rows, values[0])
-  } else {
-    values
+  values
+}
+
+///|
+fn Reader::read_vector(
+  self : Reader,
+  typ : Type,
+  rows : Int32,
+  remaining : Ref[Int32],
+  depth : Int32,
+  scale : Int32,
+  row_weights : Array[Int32]?,
+) -> Array[Value] raise WireError {
+  if depth > max_nesting_depth {
+    raise Limit("vector nesting exceeds limit")
+  }
+  if typ is Decimal(dec_width, dec_scale) {
+    validate_decimal(dec_width, dec_scale)
+  }
+  let total_weight = consume_vector_budget(rows, remaining, scale, row_weights)
+  let encoding = self.optional_index(90, 0UL)
+  match encoding {
+    0UL =>
+      self.read_flat_payload(typ, rows, remaining, depth, scale, row_weights)
+    1UL => raise Unsupported("vector encoding FSST_VECTOR (1)")
+    2UL if rows > 0 => {
+      let values = self.read_flat_payload(
+        typ,
+        1,
+        remaining,
+        depth,
+        total_weight.to_int(),
+        None,
+      )
+      Array::make(rows, values[0])
+    }
+    3UL => self.read_dictionary(typ, rows, remaining, depth, scale, row_weights)
+    4UL => self.read_sequence(typ, rows)
+    5UL => raise Unsupported("vector encoding SHREDDED_VECTOR (5)")
+    _ => raise Unsupported("vector encoding \{encoding}")
   }
 }
 
@@ -839,24 +1015,246 @@ fn Reader::vector(
     Some(r) => r
     None => Ref(max_cells)
   }
-  self.read_vector(typ, rows, remaining, 0, 1)
+  self.read_vector(typ, rows, remaining, 0, 1, None)
 }
 
 ///|
-fn Writer::write_vector(
+priv struct ValueKey(Value)
+
+///|
+fn value_within_depth(value : Value, depth : Int32) -> Bool {
+  if depth > max_nesting_depth {
+    return false
+  }
+  match value {
+    List(items) | Struct(items) =>
+      items.all(item => value_within_depth(item, depth + 1))
+    Map(pairs) =>
+      pairs.all(pair => {
+        value_within_depth(pair.0, depth + 1) &&
+        value_within_depth(pair.1, depth + 1)
+      })
+    _ => true
+  }
+}
+
+///|
+impl Eq for ValueKey with fn equal(self, other) {
+  match (self.0, other.0) {
+    (Null, Null) => true
+    (Boolean(a), Boolean(b)) => a == b
+    (Signed(a), Signed(b)) => a == b
+    (Unsigned(a), Unsigned(b)) => a == b
+    (Float(a), Float(b)) => a.reinterpret_as_uint() == b.reinterpret_as_uint()
+    (Double(a), Double(b)) =>
+      a.reinterpret_as_uint64() == b.reinterpret_as_uint64()
+    (Decimal(ua, la), Decimal(ub, lb)) => ua == ub && la == lb
+    (Text(a), Text(b)) => a == b
+    (Binary(a), Binary(b)) => a == b
+    (Interval(ma, da, usa), Interval(mb, db, usb)) =>
+      ma == mb && da == db && usa == usb
+    (List(a), List(b)) | (Struct(a), Struct(b)) => {
+      if a.length() != b.length() {
+        return false
+      }
+      for i in 0..<a.length() {
+        if ValueKey(a[i]) != ValueKey(b[i]) {
+          return false
+        }
+      }
+      true
+    }
+    (Map(a), Map(b)) => {
+      if a.length() != b.length() {
+        return false
+      }
+      for i in 0..<a.length() {
+        if ValueKey(a[i].0) != ValueKey(b[i].0) ||
+          ValueKey(a[i].1) != ValueKey(b[i].1) {
+          return false
+        }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+///|
+impl Hash for ValueKey with fn hash_combine(self, hasher) {
+  match self.0 {
+    Null => hasher.combine_int(0)
+    Boolean(v) => {
+      hasher.combine_int(1)
+      hasher.combine_bool(v)
+    }
+    Signed(v) => {
+      hasher.combine_int(2)
+      hasher.combine_int64(v)
+    }
+    Unsigned(v) => {
+      hasher.combine_int(3)
+      hasher.combine_uint64(v)
+    }
+    Float(v) => {
+      hasher.combine_int(4)
+      hasher.combine_uint(v.reinterpret_as_uint())
+    }
+    Double(v) => {
+      hasher.combine_int(5)
+      hasher.combine_uint64(v.reinterpret_as_uint64())
+    }
+    Decimal(u, l) => {
+      hasher.combine_int(6)
+      hasher.combine_int64(u)
+      hasher.combine_uint64(l)
+    }
+    Text(s) => {
+      hasher.combine_int(7)
+      hasher.combine_string(s)
+    }
+    Binary(b) => {
+      hasher.combine_int(8)
+      hasher.combine_bytes(b)
+    }
+    Interval(m, d, us) => {
+      hasher.combine_int(9)
+      hasher.combine_int(m)
+      hasher.combine_int(d)
+      hasher.combine_int64(us)
+    }
+    List(items) => {
+      hasher.combine_int(10)
+      hasher.combine_int(items.length())
+      for item in items {
+        Hash::hash_combine(ValueKey(item), hasher)
+      }
+    }
+    Struct(fields) => {
+      hasher.combine_int(11)
+      hasher.combine_int(fields.length())
+      for field in fields {
+        Hash::hash_combine(ValueKey(field), hasher)
+      }
+    }
+    Map(pairs) => {
+      hasher.combine_int(12)
+      hasher.combine_int(pairs.length())
+      for pair in pairs {
+        Hash::hash_combine(ValueKey(pair.0), hasher)
+        Hash::hash_combine(ValueKey(pair.1), hasher)
+      }
+    }
+  }
+}
+
+///|
+fn Writer::try_write_sequence(
+  self : Writer,
+  typ : Type,
+  values : Array[Value],
+) -> Bool raise WireError {
+  guard sequence_bounds(typ) is Some((min_val, max_val)) else { return false }
+  guard values[0] is Signed(v0) && values[1] is Signed(v1) else { return false }
+  if v0 < min_val || v0 > max_val || v1 < min_val || v1 > max_val {
+    return false
+  }
+  let inc_big = @bigint.BigInt::from_int64(v1) - @bigint.BigInt::from_int64(v0)
+  let min_big = @bigint.BigInt::from_int64(min_val)
+  let max_big = @bigint.BigInt::from_int64(max_val)
+  if inc_big == @bigint.BigInt::from_int(0) ||
+    inc_big < min_big ||
+    inc_big > max_big {
+    return false
+  }
+  let mut expected = @bigint.BigInt::from_int64(v1)
+  for i in 2..<values.length() {
+    guard values[i] is Signed(vi) else { return false }
+    if vi < min_val || vi > max_val {
+      return false
+    }
+    expected = expected + inc_big
+    if @bigint.BigInt::from_int64(vi) != expected {
+      return false
+    }
+  }
+  self.index_field(90, 4UL)
+  self.field(91)
+  self.sleb(v0)
+  self.field(92)
+  self.sleb(inc_big.to_int64())
+  self.field(end_object)
+  if self.bytes.length() > max_message_bytes {
+    raise Limit("message exceeds byte budget")
+  }
+  true
+}
+
+///|
+fn Writer::try_write_dictionary(
   self : Writer,
   typ : Type,
   values : Array[Value],
   remaining : Ref[Int32],
   depth : Int32,
+  scale : Int32,
+  row_weights : Array[Int32]?,
+) -> Bool raise WireError {
+  if typ is (Float | Double | SqlNull) {
+    return false
+  }
+  let seen : Map[ValueKey, Int32] = Map([])
+  let dict : Array[Value] = []
+  let sel : Array[Int32] = []
+  for value in values {
+    if !value_within_depth(value, 0) {
+      return false
+    }
+    let key = ValueKey(value)
+    match seen.get(key) {
+      Some(idx) => sel.push(idx)
+      None => {
+        let idx = dict.length()
+        dict.push(value)
+        if dict.length() * 2 >= values.length() {
+          return false
+        }
+        seen.set(key, idx)
+        sel.push(idx)
+      }
+    }
+  }
+  let dict_weights_64 : Array[Int64] = Array::make(dict.length(), 0L)
+  for i in 0..<values.length() {
+    let slot = sel[i]
+    dict_weights_64[slot] += weight_at(row_weights, i, scale)
+  }
+  let dict_weights = Array::makei(dict.length(), j => {
+    dict_weights_64[j].to_int()
+  })
+  if values.length() > (max_message_bytes - self.bytes.length()) / 4 {
+    raise Limit("message exceeds byte budget")
+  }
+  self.index_field(90, 3UL)
+  self.index_field(91, (values.length() * 4).to_uint64())
+  for idx in sel {
+    self.fixed(idx.to_uint64(), 4)
+  }
+  self.index_field(92, dict.length().to_uint64())
+  self.write_flat_payload(typ, dict, remaining, depth, 1, Some(dict_weights))
+  true
+}
+
+///|
+fn Writer::write_flat_payload(
+  self : Writer,
+  typ : Type,
+  values : Array[Value],
+  remaining : Ref[Int32],
+  depth : Int32,
+  scale : Int32,
+  row_weights : Array[Int32]?,
 ) -> Unit raise WireError {
-  if depth > max_nesting_depth {
-    raise Limit("vector nesting exceeds limit")
-  }
-  if values.length() > remaining.val {
-    raise Limit("result exceeds cell budget")
-  }
-  remaining.val -= values.length()
   self.field(100)
   let has_null = values.any(value => value == Null)
   self.fixed(if has_null { 1UL } else { 0UL }, 1)
@@ -896,13 +1294,24 @@ fn Writer::write_vector(
       }
       self.index_field(103, fields.length().to_uint64())
       for k in 0..<fields.length() {
-        self.write_vector(fields[k].1, child_cols[k], remaining, depth + 1)
+        self.write_vector(
+          fields[k].1,
+          child_cols[k],
+          remaining,
+          depth + 1,
+          scale,
+          row_weights,
+          true,
+        )
       }
     }
     List(_) | Map(_, _) => {
       let entries : Array[(Int32, Int32)] = []
       let flat_children : Array[Value] = []
-      for value in values {
+      let child_weights : Array[Int32] = []
+      let mut total_slice_elements : Int64 = 0L
+      for i, value in values {
+        let w = weight_at(row_weights, i, scale)
         match (typ, value) {
           (_, Null) => entries.push((0, 0))
           (List(_), List(items)) => {
@@ -910,8 +1319,14 @@ fn Writer::write_vector(
             if items.length() > max_cells - offset {
               raise Limit("list vector exceeds cell budget")
             }
+            total_slice_elements += w * items.length().to_int64()
+            if total_slice_elements > remaining.val.to_int64() {
+              raise Limit("result exceeds cell budget")
+            }
+            let w_i = w.to_int()
             for item in items {
               flat_children.push(item)
+              child_weights.push(w_i)
             }
             entries.push((offset, items.length()))
           }
@@ -920,11 +1335,17 @@ fn Writer::write_vector(
             if pairs.length() > max_cells - offset {
               raise Limit("map vector exceeds cell budget")
             }
+            total_slice_elements += w * pairs.length().to_int64()
+            if total_slice_elements > remaining.val.to_int64() {
+              raise Limit("result exceeds cell budget")
+            }
+            let w_i = w.to_int()
             for pair in pairs {
               if pair.0 == Null {
                 raise Malformed("MAP key cannot be NULL")
               }
               flat_children.push(Struct([pair.0, pair.1]))
+              child_weights.push(w_i)
             }
             entries.push((offset, pairs.length()))
           }
@@ -947,6 +1368,9 @@ fn Writer::write_vector(
         flat_children,
         remaining,
         depth + 1,
+        1,
+        Some(child_weights),
+        true,
       )
     }
     Varchar | Blob => {
@@ -993,6 +1417,34 @@ fn Writer::write_vector(
 }
 
 ///|
+fn Writer::write_vector(
+  self : Writer,
+  typ : Type,
+  values : Array[Value],
+  remaining : Ref[Int32],
+  depth : Int32,
+  scale : Int32,
+  row_weights : Array[Int32]?,
+  compress : Bool,
+) -> Unit raise WireError {
+  if depth > max_nesting_depth {
+    raise Limit("vector nesting exceeds limit")
+  }
+  ignore(consume_vector_budget(values.length(), remaining, scale, row_weights))
+  if compress && values.length() >= 4 {
+    if self.try_write_sequence(typ, values) {
+      return
+    }
+    if self.try_write_dictionary(
+        typ, values, remaining, depth, scale, row_weights,
+      ) {
+      return
+    }
+  }
+  self.write_flat_payload(typ, values, remaining, depth, scale, row_weights)
+}
+
+///|
 fn Writer::vector(
   self : Writer,
   typ : Type,
@@ -1006,7 +1458,7 @@ fn Writer::vector(
       Ref(max_cells)
     }
   }
-  self.write_vector(typ, values, remaining, 0)
+  self.write_vector(typ, values, remaining, 0, 1, None, true)
 }
 
 ///|
