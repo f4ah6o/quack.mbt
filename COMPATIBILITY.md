@@ -4,7 +4,7 @@ DuckDB `v2.0.1` at `8d78114e90a53823803660bf821f6073ac87da8c`. Quack v3 at `3bc6
 
 | Layer | Feature | Status | Verification direction | Limitation |
 | --- | --- | --- | --- | --- |
-| wire | binary serializer | verified | MoonBit native → DuckDB v2.0.1; DuckDB v2.0.1 → MoonBit native | Evidence covers the serializer fields exercised by handshake, SELECT 42, multi-batch FETCH, ACK (15), CANCEL (12) and disconnect. |
+| wire | binary serializer | verified | MoonBit native → DuckDB v2.0.1; DuckDB v2.0.1 → MoonBit native; Wire verifier ↔ DuckDB v2.0.1 and MoonBit native (ACK 15) | Real clients cover serializer fields for handshake, SELECT 42, multi-batch FETCH, CANCEL (12), and disconnect. ACK (15) upstream round trips are covered via Wire verifier and local MoonBit tests. |
 | wire | v3 inline messages and flat vectors | verified | MoonBit native → DuckDB v2.0.1; DuckDB v2.0.1 → MoonBit native; Chromium JS and Wasm-GC → DuckDB v2.0.1 | The upstream round trips exercise INTEGER and typed INTEGER NULL. Other scalar layouts have MoonBit-only coverage. Dictionary/sequence, standalone SQLNULL, DECIMAL, INTERVAL and nested types are refused. |
 | wire | unsupported message and type rejection | explicitly_refused | Pending | Unknown message, type metadata and vector kinds fail explicitly. |
 | client | connection, inline SQL, heartbeat and disconnect | verified | MoonBit ↔ MoonBit; MoonBit native → DuckDB v2.0.1 | Heartbeat coverage is local. Stable client-ID reconnect and parallel request handling are outside this slice. |

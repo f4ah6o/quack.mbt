@@ -30,13 +30,14 @@
       ],
       "fixtures": [
         "wire_wbtest",
-        "actions run 47137967684 / upstream-wire-fixtures"
+        "scripts/oracle.py (real_client + wire_verifier)"
       ],
       "directions": [
         "MoonBit native → DuckDB v2.0.1",
-        "DuckDB v2.0.1 → MoonBit native"
+        "DuckDB v2.0.1 → MoonBit native",
+        "Wire verifier ↔ DuckDB v2.0.1 and MoonBit native (ACK 15)"
       ],
-      "limitations": "Evidence covers the serializer fields exercised by handshake, SELECT 42, multi-batch FETCH, ACK (15), CANCEL (12) and disconnect."
+      "limitations": "Real clients cover serializer fields for handshake, SELECT 42, multi-batch FETCH, CANCEL (12), and disconnect. ACK (15) upstream round trips are covered via Wire verifier and local MoonBit tests."
     },
     {
       "category": "wire",
@@ -51,7 +52,7 @@
       ],
       "fixtures": [
         "wire_wbtest",
-        "actions run 47137967684 / upstream-wire-fixtures"
+        "scripts/oracle.py (upstream-wire-fixtures)"
       ],
       "directions": [
         "MoonBit native → DuckDB v2.0.1",
@@ -88,7 +89,7 @@
       ],
       "fixtures": [
         "memory_test",
-        "actions run 47137967684 / upstream-wire-fixtures"
+        "scripts/oracle.py (upstream-wire-fixtures)"
       ],
       "directions": [
         "MoonBit ↔ MoonBit",
@@ -188,8 +189,7 @@
       ],
       "fixtures": [
         "native_cli loopback",
-        "actions run 47137967684 / upstream-wire-fixtures",
-        "scripts/oracle.py"
+        "scripts/oracle.py (CI on ubuntu-24.04; local verification on macOS arm64)"
       ],
       "directions": [
         "MoonBit native → DuckDB v2.0.1",
@@ -285,8 +285,7 @@
         "native-macos"
       ],
       "fixtures": [
-        "actions run 47137967684 / upstream-wire-fixtures",
-        "scripts/oracle.py: 12 pass, 0 fail, 1 not_run (wire-to-moonbit-w3 pending engine cancellation)"
+        "scripts/oracle.py (without --browser: 11 pass, 0 fail, 1 not_run; with --browser: 12 pass, 0 fail, 1 not_run; CI runs on ubuntu-24.04 and local checks ran on macOS arm64)"
       ],
       "directions": [
         "MoonBit native → DuckDB v2.0.1",
@@ -305,7 +304,7 @@
         "wasm-gc"
       ],
       "fixtures": [
-        "actions run 47137967684 / browser-http.jsonl"
+        "scripts/oracle.py --browser / browser-http.jsonl"
       ],
       "directions": [
         "Chromium JS → DuckDB v2.0.1",
@@ -313,11 +312,5 @@
       ],
       "limitations": "Verified SELECT 42 and typed NULL over HTTP with CORS."
     }
-  ],
-  "evidence_run": {
-    "repository": "f4ah6o/quack.mbt",
-    "run_id": 47137967684,
-    "head_sha": "6fff066a8ce0770b46820e15f7212c402f588f2f",
-    "artifact_id": 15740552207
-  }
+  ]
 }

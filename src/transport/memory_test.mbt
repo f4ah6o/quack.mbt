@@ -379,3 +379,48 @@ test "repeated client_query_id on Prepare, inline_rows boundary overshoot, and A
     is None,
   )
 }
+
+///|
+test "out-of-order fetch_batch preserves contiguous ack frontier and rejects skipped terminal completion" {
+  let c = @client.Client::new()
+  let s = @server.Server::new("secret", () => "local-session")
+  ignore(@transport.exchange_memory(c, s, c.connect("secret"), 0L))
+  // 4100 rows with inline_rows=0 produces 3 batches (2048 + 2048 + 4).
+  ignore(
+    @transport.exchange_memory(
+      c,
+      s,
+      c.query("SELECT i FROM range(4100) AS t(i)", inline_rows=Some(0UL)),
+      1L,
+    ),
+  )
+  // Fetch batch 2 first (skipping batch 1).
+  let b2 = @transport.exchange_memory(c, s, c.fetch_batch(2UL, 0UL), 2L).unwrap()
+  assert_int_range(b2.chunks, 2048L, 4096L)
+  // Sequential fetch() must ask for missing batch 1 with ack=0 (not ack batch 1 away).
+  let b1 = @transport.exchange_memory(c, s, c.fetch(), 3L).unwrap()
+  assert_int_range(b1.chunks, 0L, 2048L)
+  // Now sequential fetch() skips already-received batch 2 and asks for batch 3 with ack=2.
+  let b3 = @transport.exchange_memory(c, s, c.fetch(), 4L).unwrap()
+  assert_int_range(b3.chunks, 4096L, 4100L)
+  let terminal = @transport.exchange_memory(c, s, c.fetch(), 5L).unwrap()
+  assert_false(terminal.more)
+
+  // Now verify terminal completion fails if batch 1 was genuinely skipped.
+  ignore(
+    @transport.exchange_memory(
+      c,
+      s,
+      c.query("SELECT i FROM range(4000) AS t(i)", inline_rows=Some(0UL)),
+      6L,
+    ),
+  )
+  let skip_b2 = @transport.exchange_memory(c, s, c.fetch_batch(2UL, 0UL), 7L).unwrap()
+  assert_int_range(skip_b2.chunks, 2048L, 4000L)
+  let premature = Ok(
+    @transport.exchange_memory(c, s, c.fetch_batch(3UL, 0UL), 8L),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(premature is Err(@client.State("invalid terminal batch count")))
+}

@@ -3,7 +3,6 @@ priv struct Stream {
   id : @codec.QueryId
   types : Array[@codec.Type]
   chunks : Array[@codec.Chunk?]
-  mut last_sent : Int32
   mut acknowledged : Int32
 }
 
@@ -146,7 +145,6 @@ fn Server::handle(
           id,
           types: result.types,
           chunks: remaining,
-          last_sent: 0,
           acknowledged: 0,
         })
       }
@@ -221,7 +219,6 @@ fn fetch(
       "Invalid Input", "Result batch has already been acknowledged",
     )
   }
-  stream.last_sent = stream.last_sent.max(index.to_int())
   response(
     Fetched({
       types: stream.types,

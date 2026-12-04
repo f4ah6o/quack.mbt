@@ -10,7 +10,9 @@ priv struct ResultCursor {
   query_id : @codec.QueryId
   names : Array[String]
   types : Array[@codec.Type]
-  mut next : UInt64
+  mut contiguous_received : UInt64
+  received_sparse : Map[UInt64, Unit]
+  mut received_count : UInt64
 }
 
 ///|
@@ -114,7 +116,7 @@ pub fn Client::fetch_batch(
 ///|
 pub fn Client::fetch(self : Client) -> Bytes raise {
   guard self.cursor is Some(cursor) else { raise State("no active result") }
-  self.fetch_batch(cursor.next, cursor.next - 1UL)
+  self.fetch_batch(cursor.contiguous_received + 1UL, cursor.contiguous_received)
 }
 
 ///|
@@ -182,7 +184,9 @@ pub fn Client::receive(
           query_id: id,
           types: result.types.copy(),
           names: result.names.copy(),
-          next: 1UL,
+          contiguous_received: 0UL,
+          received_sparse: {},
+          received_count: 0UL,
         })
       }
       Some(result)
@@ -193,7 +197,9 @@ pub fn Client::receive(
         guard batch.index is None &&
           batch.total is Some(total) &&
           requested_index > total &&
-          total == cursor.next - 1UL else {
+          cursor.contiguous_received == total &&
+          cursor.received_count == total &&
+          cursor.received_sparse.is_empty() else {
           self.reset()
           raise State("invalid terminal batch count")
         }
@@ -212,7 +218,22 @@ pub fn Client::receive(
           self.reset()
           raise State("out-of-order batch or schema mismatch")
         }
-        cursor.next = cursor.next.max(requested_index + 1UL)
+        if requested_index > cursor.contiguous_received &&
+          !cursor.received_sparse.contains(requested_index) {
+          if cursor.received_sparse.length() >= 1024 {
+            self.reset()
+            raise State("too many out-of-order batches")
+          }
+          cursor.received_sparse[requested_index] = ()
+          cursor.received_count += 1UL
+          while cursor.received_sparse.contains(
+                  cursor.contiguous_received + 1UL,
+                ) {
+            let next_idx = cursor.contiguous_received + 1UL
+            cursor.received_sparse.remove(next_idx)
+            cursor.contiguous_received = next_idx
+          }
+        }
         Some({
           types: cursor.types.copy(),
           names: cursor.names.copy(),

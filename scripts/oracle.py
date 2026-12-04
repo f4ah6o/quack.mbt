@@ -765,7 +765,7 @@ def _run_wire_w1(port: int, details: dict[str, Any], *, is_upstream: bool) -> di
     assert b2.batch_index == 2 and b2.chunk_count > 0 and b2.total_batches is None, b2
     b2_rows = [v for ch in b2.chunks for v in ch.columns[0]]
 
-    # Probe post-ACK FETCH(1, ack=1) and record exact behavior
+    # Probe post-ACK FETCH(1, ack=1): must never re-serve data chunks after ACK(1).
     post_ack = client.fetch(qid, 1, 1, timeout=10.0)
     post_ack_record: dict[str, Any] = {
         "response_tag": post_ack.response.tag,
@@ -775,9 +775,21 @@ def _run_wire_w1(port: int, details: dict[str, Any], *, is_upstream: bool) -> di
         post_ack_record["chunk_count"] = post_ack.response.body.chunk_count
         post_ack_record["batch_index"] = post_ack.response.body.batch_index
         post_ack_record["total_batches"] = post_ack.response.body.total_batches
+        if post_ack.response.body.chunk_count > 0:
+            failures.append(f"post-ACK FETCH(1, ack=1) illegally re-served data chunks: {post_ack.response.body!r}")
+        if not is_upstream:
+            failures.append(f"MoonBit post-ACK FETCH(1, ack=1) expected RemoteError, got {post_ack.response.body!r}")
+        elif post_ack.response.body.batch_index is not None:
+            failures.append(f"DuckDB post-ACK FETCH(1, ack=1) expected batch_index=None, got {post_ack.response.body!r}")
     elif isinstance(post_ack.response.body, qw.RemoteError):
         post_ack_record["kind"] = post_ack.response.body.kind
         post_ack_record["message"] = post_ack.response.body.message
+        if is_upstream:
+            failures.append(f"DuckDB post-ACK FETCH(1, ack=1) returned unexpected error: {post_ack.response.body!r}")
+        elif post_ack.response.body.kind != "Invalid Input" or "acknowledged" not in post_ack.response.body.message.lower():
+            failures.append(f"MoonBit post-ACK FETCH(1, ack=1) unexpected error: {post_ack.response.body!r}")
+    else:
+        failures.append(f"post-ACK FETCH(1, ack=1) returned unexpected body: {post_ack.response.body!r}")
     details["post_ack_fetch_1"] = post_ack_record
 
     # Drain remaining batches 3..total, reaching FETCH(total+1, ack=total)
@@ -808,6 +820,11 @@ def _run_wire_w1(port: int, details: dict[str, Any], *, is_upstream: bool) -> di
         details["total_batches"] = total
         if total < 3:
             failures.append(f"expected >= 3 batches for 6000 rows, got {total}")
+        if is_upstream and isinstance(post_ack.response.body, qw.Fetched):
+            if post_ack.response.body.total_batches != total:
+                failures.append(
+                    f"DuckDB post-ACK FETCH(1, ack=1) total_batches={post_ack.response.body.total_batches} != {total}"
+                )
         # Second terminal probe FETCH(total+2, ack=total)
         ft2 = client.fetch(qid, total + 2, total)
         if not isinstance(ft2.response.body, qw.Fetched):
@@ -863,6 +880,11 @@ def _run_wire_w2(port: int) -> dict[str, Any]:
     wrong_cancel = client.cancel(qw.QueryId(0, 999999))
     if not isinstance(wrong_cancel.response.body, qw.RemoteError):
         failures.append(f"wrong-UUID CANCEL expected ERROR(100), got {wrong_cancel.response.body!r}")
+
+    # Verify wrong-UUID CANCEL left the active stream intact (pre-ACK batch 1 still fetchable).
+    f1_intact = client.fetch(u1, 1, 0)
+    if not isinstance(f1_intact.response.body, qw.Fetched) or f1_intact.response.body.batch_index != 1:
+        failures.append(f"stream did not remain intact after wrong-UUID CANCEL: {f1_intact.response.body!r}")
 
     cancel1 = client.cancel(u1)
     if not isinstance(cancel1.response.body, qw.Success):
