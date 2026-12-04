@@ -466,10 +466,11 @@ def _extract_moonbit_value(item: Any, wire_typ: qw.LogicalType) -> Any:
                 elif len(args) == 1 and isinstance(args[0], str):
                     return qw.decimal_to_unscaled(args[0], wire_typ.width, wire_typ.scale)
                 elif len(args) == 2 and isinstance(args[0], int) and isinstance(args[1], int):
-                    assert args[1] == wire_typ.scale, (
-                        f"Decimal value scale {args[1]} != column scale {wire_typ.scale}"
-                    )
-                    return int(args[0])
+                    upper = int(args[0])
+                    lower = int(args[1])
+                    assert -(1 << 63) <= upper < (1 << 63), f"Decimal upper out of Int64 range: {upper}"
+                    assert 0 <= lower < (1 << 64), f"Decimal lower out of UInt64 range: {lower}"
+                    return (upper << 64) + lower
             elif ctor == "Signed" and len(args) == 1 and isinstance(args[0], int) and wire_typ.width <= 18:
                 return int(args[0])
             elif ctor == "Int128" and len(args) == 2 and all(isinstance(v, int) for v in args):
