@@ -883,7 +883,11 @@ def _run_wire_w2(port: int) -> dict[str, Any]:
 
     # Verify wrong-UUID CANCEL left the active stream intact (pre-ACK batch 1 still fetchable).
     f1_intact = client.fetch(u1, 1, 0)
-    if not isinstance(f1_intact.response.body, qw.Fetched) or f1_intact.response.body.batch_index != 1:
+    if (
+        not isinstance(f1_intact.response.body, qw.Fetched)
+        or f1_intact.response.body.batch_index != 1
+        or f1_intact.response_bytes != f1.response_bytes
+    ):
         failures.append(f"stream did not remain intact after wrong-UUID CANCEL: {f1_intact.response.body!r}")
 
     cancel1 = client.cancel(u1)

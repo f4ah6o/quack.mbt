@@ -208,7 +208,7 @@
         "wasm-gc"
       ],
       "fixtures": [
-        "actions run 47137967684 / browser-http.jsonl"
+        "scripts/oracle.py --browser / browser-http.jsonl"
       ],
       "directions": [
         "Chromium JS and Wasm-GC → DuckDB v2.0.1"

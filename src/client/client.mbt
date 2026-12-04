@@ -218,13 +218,8 @@ pub fn Client::receive(
           self.reset()
           raise State("out-of-order batch or schema mismatch")
         }
-        if requested_index > cursor.contiguous_received &&
-          !cursor.received_sparse.contains(requested_index) {
-          if cursor.received_sparse.length() >= 1024 {
-            self.reset()
-            raise State("too many out-of-order batches")
-          }
-          cursor.received_sparse[requested_index] = ()
+        if requested_index == cursor.contiguous_received + 1UL {
+          cursor.contiguous_received = requested_index
           cursor.received_count += 1UL
           while cursor.received_sparse.contains(
                   cursor.contiguous_received + 1UL,
@@ -233,6 +228,14 @@ pub fn Client::receive(
             cursor.received_sparse.remove(next_idx)
             cursor.contiguous_received = next_idx
           }
+        } else if requested_index > cursor.contiguous_received &&
+          !cursor.received_sparse.contains(requested_index) {
+          if cursor.received_sparse.length() >= 1024 {
+            self.reset()
+            raise State("too many out-of-order batches")
+          }
+          cursor.received_sparse[requested_index] = ()
+          cursor.received_count += 1UL
         }
         Some({
           types: cursor.types.copy(),
