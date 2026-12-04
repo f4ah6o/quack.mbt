@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import struct
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
@@ -17,6 +18,22 @@ MAX_CHUNKS = 64
 MAX_CELLS = 524288
 MAX_CHUNK_ROWS = 2048
 MAX_NESTING_DEPTH = 16
+
+VECTOR_FLAT = 0
+VECTOR_FSST = 1
+VECTOR_CONSTANT = 2
+VECTOR_DICTIONARY = 3
+VECTOR_SEQUENCE = 4
+VECTOR_SHREDDED = 5
+
+VECTOR_TYPE_NAMES = {
+    VECTOR_FLAT: "FLAT_VECTOR",
+    VECTOR_FSST: "FSST_VECTOR",
+    VECTOR_CONSTANT: "CONSTANT_VECTOR",
+    VECTOR_DICTIONARY: "DICTIONARY_VECTOR",
+    VECTOR_SEQUENCE: "SEQUENCE_VECTOR",
+    VECTOR_SHREDDED: "SHREDDED_VECTOR",
+}
 
 MSG_CONNECTION_REQUEST = 1
 MSG_CONNECTION_RESPONSE = 2
@@ -150,6 +167,13 @@ TYPE_WIDTHS = {
     TYPE_INTERVAL: 16,
     TYPE_VARCHAR: 0,
     TYPE_BLOB: 0,
+}
+
+SEQUENCE_SIGNED_INT_BOUNDS = {
+    TYPE_TINYINT: (-(1 << 7), (1 << 7) - 1),
+    TYPE_SMALLINT: (-(1 << 15), (1 << 15) - 1),
+    TYPE_INTEGER: (-(1 << 31), (1 << 31) - 1),
+    TYPE_BIGINT: (-(1 << 63), (1 << 63) - 1),
 }
 
 
@@ -331,12 +355,38 @@ class Prepare:
     inline_rows: int | None = None
 
 
+@dataclass(frozen=True)
+class VectorSpec:
+    """Optional encoding specification for BinaryWriter (including nested children)."""
+
+    encoding: int = VECTOR_FLAT
+    seq_params: tuple[int, int] | None = None
+    dict_spec: tuple[list[int], list[Any]] | None = None
+    children: tuple[VectorSpec, ...] = ()
+
+
 @dataclass
 class Chunk:
     rows: int
     types: list[LogicalType]
     columns: list[list[Any]]
     constant_columns: set[int] = field(default_factory=set, compare=False, repr=False)
+    column_encodings: dict[int, int] = field(default_factory=dict, compare=False, repr=False)
+    vector_specs: dict[int, VectorSpec] = field(default_factory=dict, compare=False, repr=False)
+    all_encodings: set[int] = field(default_factory=set, compare=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self.constant_columns = set(self.constant_columns)
+        self.column_encodings = dict(self.column_encodings)
+        self.vector_specs = dict(self.vector_specs)
+        self.all_encodings = set(self.all_encodings)
+        for idx in self.constant_columns:
+            self.column_encodings.setdefault(idx, VECTOR_CONSTANT)
+        for idx, spec in self.vector_specs.items():
+            self.column_encodings.setdefault(idx, spec.encoding)
+        for idx, enc in self.column_encodings.items():
+            if enc == VECTOR_CONSTANT:
+                self.constant_columns.add(idx)
 
 
 @dataclass
@@ -447,6 +497,110 @@ class Message:
         if isinstance(b, RemoteError):
             return MSG_ERROR_RESPONSE
         raise WireError(f"Unsupported body type: {type(b).__name__}")
+
+
+def _validate_sequence(typ: LogicalType, rows: int, seq_start: int, seq_increment: int) -> None:
+    if isinstance(typ, (DecimalType, ListType, StructType, MapType)) or typ not in SEQUENCE_SIGNED_INT_BOUNDS:
+        raise WireError(f"SEQUENCE_VECTOR unsupported for non-signed-integer type {type_name(typ)}")
+    min_v, max_v = SEQUENCE_SIGNED_INT_BOUNDS[typ]
+    if isinstance(seq_start, bool) or not (min_v <= seq_start <= max_v):
+        raise WireError(f"SEQUENCE_VECTOR start {seq_start} out of range for {type_name(typ)}")
+    if isinstance(seq_increment, bool) or not (min_v <= seq_increment <= max_v):
+        raise WireError(f"SEQUENCE_VECTOR increment {seq_increment} out of range for {type_name(typ)}")
+    if rows > 0:
+        last = seq_start + (rows - 1) * seq_increment
+        if not (min_v <= last <= max_v):
+            raise WireError(f"SEQUENCE_VECTOR value {last} overflows {type_name(typ)}")
+
+
+def _value_key(value: Any) -> Any:
+    if value is None:
+        return ("N",)
+    if isinstance(value, bool):
+        return ("B", value)
+    if isinstance(value, int):
+        return ("I", value)
+    if isinstance(value, float):
+        return ("F", struct.pack("<d", value))
+    if isinstance(value, str):
+        return ("S", value)
+    if isinstance(value, (bytes, bytearray)):
+        return ("Y", bytes(value))
+    if isinstance(value, IntervalValue):
+        return ("IV", value.months, value.days, value.micros)
+    if isinstance(value, list):
+        return ("L", tuple(_value_key(item) for item in value))
+    if isinstance(value, dict):
+        return ("D", tuple((k, _value_key(v)) for k, v in value.items()))
+    if isinstance(value, tuple):
+        return ("T", tuple(_value_key(item) for item in value))
+    return ("O", value)
+
+
+def _compute_dictionary_weights(
+    sel_indices: tuple[int, ...] | list[int],
+    dict_count: int,
+    row_weights: list[int] | None,
+    budget_left: int,
+) -> list[int]:
+    if dict_count > MAX_CELLS or dict_count > budget_left:
+        raise WireError("result exceeds cell budget")
+    dict_weights = [0] * dict_count
+    if row_weights is None:
+        for idx in sel_indices:
+            if idx < 0 or idx >= dict_count:
+                raise WireError(f"dictionary selection index {idx} out of range for dict_count={dict_count}")
+            dict_weights[idx] += 1
+    else:
+        for r_idx, idx in enumerate(sel_indices):
+            if idx < 0 or idx >= dict_count:
+                raise WireError(f"dictionary selection index {idx} out of range for dict_count={dict_count}")
+            dict_weights[idx] += row_weights[r_idx]
+    total = 0
+    for j in range(dict_count):
+        if dict_weights[j] == 0:
+            dict_weights[j] = 1
+        total += dict_weights[j]
+    if total > budget_left:
+        raise WireError("result exceeds cell budget")
+    return dict_weights
+
+
+def _compute_list_child_weights(
+    entries: list[tuple[int, int]],
+    list_size: int,
+    is_valid: Callable[[int], bool],
+    payload_weights: list[int] | None,
+    budget_left: int,
+) -> list[int]:
+    if list_size > MAX_CELLS or list_size > budget_left:
+        raise WireError("result exceeds cell budget")
+    weighted_slice_total = 0
+    for i, (_off, ln) in enumerate(entries):
+        if is_valid(i):
+            w_i = 1 if payload_weights is None else payload_weights[i]
+            weighted_slice_total += ln * w_i
+            if weighted_slice_total > budget_left:
+                raise WireError("result exceeds cell budget")
+    if list_size == 0:
+        return []
+    diff = [0] * (list_size + 1)
+    for i, (off, ln) in enumerate(entries):
+        if is_valid(i) and ln > 0:
+            w_i = 1 if payload_weights is None else payload_weights[i]
+            diff[off] += w_i
+            diff[off + ln] -= w_i
+    child_weights: list[int] = []
+    cur = 0
+    total_child_weight = 0
+    for j in range(list_size):
+        cur += diff[j]
+        w_j = cur if cur > 1 else 1
+        child_weights.append(w_j)
+        total_child_weight += w_j
+    if total_child_weight > budget_left:
+        raise WireError("result exceeds cell budget")
+    return child_weights
 
 
 class BinaryWriter:
@@ -653,13 +807,23 @@ class BinaryWriter:
     def _write_list_layout(
         self,
         entries: list[tuple[int, int]],
+        row_valid: list[bool],
         child_type: LogicalType,
         child_values: list[Any],
         *,
+        child_spec: VectorSpec | None,
         _depth: int,
         _budget: list[int],
+        _row_weights: list[int] | None,
     ) -> None:
         list_size = len(child_values)
+        child_weights = _compute_list_child_weights(
+            entries,
+            list_size,
+            lambda i: row_valid[i],
+            _row_weights,
+            _budget[0],
+        )
         self.index_field(104, list_size)
         self.index_field(105, len(entries))
         for offset, length in entries:
@@ -667,36 +831,25 @@ class BinaryWriter:
             self.index_field(101, length)
             self.end_object()
         self.field(106)
-        self.vector(child_type, child_values, constant=False, _depth=_depth, _budget=_budget)
+        self.vector(
+            child_type,
+            child_values,
+            spec=child_spec,
+            _depth=_depth,
+            _budget=_budget,
+            _row_weights=child_weights,
+        )
 
-    def vector(
+    def _write_flat_vector(
         self,
         typ: LogicalType,
         values: list[Any],
         *,
-        constant: bool = False,
+        children: tuple[VectorSpec, ...] = (),
         _depth: int = 0,
-        _budget: list[int] | None = None,
-        _scale: int = 1,
+        _budget: list[int],
+        _row_weights: list[int] | None = None,
     ) -> None:
-        if _depth > MAX_NESTING_DEPTH:
-            raise WireError(f"vector nesting depth {_depth} exceeds max {MAX_NESTING_DEPTH}")
-        if _budget is None:
-            _budget = [MAX_CELLS]
-        if constant:
-            if not values:
-                raise WireError("cannot encode 0-row vector as CONSTANT_VECTOR")
-            first = values[0]
-            if any(v != first for v in values):
-                raise WireError("CONSTANT_VECTOR requires all rows to be equal")
-            child_scale = len(values) * _scale
-            if child_scale > _budget[0]:
-                raise WireError("result exceeds cell budget")
-            self.index_field(90, 2)
-            self.vector(typ, [first], constant=False, _depth=_depth, _budget=_budget, _scale=child_scale)
-            return
-        self._consume_cells(len(values) * _scale, _budget)
-
         if typ == TYPE_SQLNULL:
             if any(v is not None for v in values):
                 raise WireError("SQLNULL column cannot contain non-null values")
@@ -726,37 +879,72 @@ class BinaryWriter:
                 if len(row) != len(typ.fields) or set(row.keys()) != expected_set:
                     raise WireError(f"STRUCT keys {list(row.keys())!r} != {expected_names!r}")
             self.index_field(103, len(typ.fields))
-            for name, child_typ in typ.fields:
-                child_vals = [None if row is None else row[name] for row in values]
-                self.vector(child_typ, child_vals, constant=False, _depth=_depth + 1, _budget=_budget)
+            for f_idx, (name, child_typ) in enumerate(typ.fields):
+                child_spec = children[f_idx] if f_idx < len(children) else None
+                if (
+                    child_spec is not None
+                    and child_spec.encoding == VECTOR_SEQUENCE
+                    and child_spec.seq_params is not None
+                ):
+                    seq0, seq_inc = child_spec.seq_params
+                    child_vals = [
+                        seq0 + r_idx * seq_inc if row is None else row[name]
+                        for r_idx, row in enumerate(values)
+                    ]
+                else:
+                    child_vals = [None if row is None else row[name] for row in values]
+                self.vector(
+                    child_typ,
+                    child_vals,
+                    spec=child_spec,
+                    _depth=_depth + 1,
+                    _budget=_budget,
+                    _row_weights=_row_weights,
+                )
             self.end_object()
             return
 
         if isinstance(typ, ListType):
             entries: list[tuple[int, int]] = []
+            row_valid: list[bool] = []
             child_vals: list[Any] = []
             for row in values:
                 if row is None:
                     entries.append((0, 0))
+                    row_valid.append(False)
                 else:
                     if not isinstance(row, list):
                         raise WireError(f"LIST value must be list or None, got {row!r}")
                     entries.append((len(child_vals), len(row)))
+                    row_valid.append(True)
                     child_vals.extend(row)
-            self._write_list_layout(entries, typ.child, child_vals, _depth=_depth + 1, _budget=_budget)
+            child_spec = children[0] if children else None
+            self._write_list_layout(
+                entries,
+                row_valid,
+                typ.child,
+                child_vals,
+                child_spec=child_spec,
+                _depth=_depth + 1,
+                _budget=_budget,
+                _row_weights=_row_weights,
+            )
             self.end_object()
             return
 
         if isinstance(typ, MapType):
             entries = []
+            row_valid = []
             child_structs: list[dict[str, Any]] = []
             for row in values:
                 if row is None:
                     entries.append((0, 0))
+                    row_valid.append(False)
                 else:
                     if not isinstance(row, list):
                         raise WireError(f"MAP value must be list of (key, value) pairs or None, got {row!r}")
                     entries.append((len(child_structs), len(row)))
+                    row_valid.append(True)
                     for pair in row:
                         if not isinstance(pair, tuple) or len(pair) != 2:
                             raise WireError(f"MAP entry must be (key, value) tuple, got {pair!r}")
@@ -764,12 +952,16 @@ class BinaryWriter:
                         if k is None:
                             raise WireError("MAP key cannot be NULL")
                         child_structs.append({"key": k, "value": v})
+            child_spec = children[0] if children else None
             self._write_list_layout(
                 entries,
+                row_valid,
                 StructType((("key", typ.key), ("value", typ.value))),
                 child_structs,
+                child_spec=child_spec,
                 _depth=_depth + 1,
                 _budget=_budget,
+                _row_weights=_row_weights,
             )
             self.end_object()
             return
@@ -806,6 +998,138 @@ class BinaryWriter:
                 self.buf.extend(raw)
         self.end_object()
 
+    def vector(
+        self,
+        typ: LogicalType,
+        values: list[Any],
+        *,
+        constant: bool = False,
+        spec: VectorSpec | None = None,
+        _depth: int = 0,
+        _budget: list[int] | None = None,
+        _row_weights: list[int] | None = None,
+    ) -> None:
+        if _depth > MAX_NESTING_DEPTH:
+            raise WireError(f"vector nesting depth {_depth} exceeds max {MAX_NESTING_DEPTH}")
+        if _budget is None:
+            _budget = [MAX_CELLS]
+        if spec is None:
+            eff_spec = VectorSpec(encoding=VECTOR_CONSTANT if constant else VECTOR_FLAT)
+        else:
+            if constant and spec.encoding != VECTOR_CONSTANT:
+                raise WireError(f"conflicting constant=True and spec.encoding={spec.encoding}")
+            eff_spec = spec
+
+        total_weight = sum(_row_weights) if _row_weights is not None else len(values)
+
+        if eff_spec.encoding == VECTOR_CONSTANT:
+            if not values:
+                raise WireError("cannot encode 0-row vector as CONSTANT_VECTOR")
+            first = values[0]
+            first_key = _value_key(first)
+            if any(_value_key(v) != first_key for v in values):
+                raise WireError("CONSTANT_VECTOR requires all rows to be equal")
+            self._consume_cells(total_weight, _budget)
+            self.index_field(90, VECTOR_CONSTANT)
+            self._write_flat_vector(
+                typ,
+                [first],
+                children=eff_spec.children,
+                _depth=_depth,
+                _budget=_budget,
+                _row_weights=[total_weight],
+            )
+            return
+
+        if eff_spec.encoding == VECTOR_SEQUENCE:
+            if eff_spec.seq_params is not None:
+                seq_start, seq_increment = eff_spec.seq_params
+                _validate_sequence(typ, len(values), seq_start, seq_increment)
+                for idx, val in enumerate(values):
+                    if isinstance(val, bool) or val != seq_start + idx * seq_increment:
+                        raise WireError("SEQUENCE_VECTOR values do not match seq_params")
+            else:
+                if any(v is None or isinstance(v, bool) or not isinstance(v, int) for v in values):
+                    raise WireError("SEQUENCE_VECTOR requires non-null signed integer values")
+                if not values:
+                    seq_start, seq_increment = 0, 1
+                elif len(values) == 1:
+                    seq_start, seq_increment = values[0], 1
+                else:
+                    seq_start = values[0]
+                    seq_increment = values[1] - values[0]
+                    for idx, val in enumerate(values):
+                        if val != seq_start + idx * seq_increment:
+                            raise WireError("values are not an arithmetic sequence for SEQUENCE_VECTOR")
+                _validate_sequence(typ, len(values), seq_start, seq_increment)
+            self._consume_cells(total_weight, _budget)
+            self.index_field(90, VECTOR_SEQUENCE)
+            self.field(91)
+            self.sleb(seq_start)
+            self.field(92)
+            self.sleb(seq_increment)
+            self.end_object()
+            return
+
+        if eff_spec.encoding == VECTOR_DICTIONARY:
+            if eff_spec.dict_spec is not None:
+                sel_indices, dict_values = eff_spec.dict_spec
+                if len(sel_indices) != len(values):
+                    raise WireError(f"DICTIONARY_VECTOR sel length {len(sel_indices)} != {len(values)}")
+                if len(values) > 0 and len(dict_values) == 0:
+                    raise WireError("DICTIONARY_VECTOR cannot have dict_count=0 when rows > 0")
+                for idx, val in zip(sel_indices, values):
+                    if idx < 0 or idx >= len(dict_values):
+                        raise WireError(
+                            f"dictionary selection index {idx} out of range for dict_count={len(dict_values)}"
+                        )
+                    if _value_key(dict_values[idx]) != _value_key(val):
+                        raise WireError("DICTIONARY_VECTOR dict_spec does not reproduce row values")
+            else:
+                sel_indices = []
+                dict_values = []
+                seen: dict[Any, int] = {}
+                for val in values:
+                    key = _value_key(val)
+                    pos = seen.get(key)
+                    if pos is None:
+                        pos = len(dict_values)
+                        seen[key] = pos
+                        dict_values.append(val)
+                    sel_indices.append(pos)
+            if total_weight > _budget[0]:
+                raise WireError("result exceeds cell budget")
+            dict_weights = _compute_dictionary_weights(sel_indices, len(dict_values), _row_weights, _budget[0])
+            self._consume_cells(sum(dict_weights), _budget)
+            self.index_field(90, VECTOR_DICTIONARY)
+            self.field(91)
+            self.blob(struct.pack(f"<{len(sel_indices)}I", *sel_indices))
+            self.index_field(92, len(dict_values))
+            self._write_flat_vector(
+                typ,
+                dict_values,
+                children=eff_spec.children,
+                _depth=_depth,
+                _budget=_budget,
+                _row_weights=dict_weights,
+            )
+            return
+
+        if eff_spec.encoding == VECTOR_FLAT:
+            self._consume_cells(total_weight, _budget)
+            self._write_flat_vector(
+                typ,
+                values,
+                children=eff_spec.children,
+                _depth=_depth,
+                _budget=_budget,
+                _row_weights=_row_weights,
+            )
+            return
+
+        enc_name = VECTOR_TYPE_NAMES.get(eff_spec.encoding, f"UNKNOWN({eff_spec.encoding})")
+        raise WireError(f"unsupported vector encoding {enc_name} ({eff_spec.encoding})")
+
     def chunk(self, chunk: Chunk, *, _budget: list[int] | None = None) -> None:
         if chunk.rows < 0 or chunk.rows > MAX_CHUNK_ROWS:
             raise WireError(f"chunk rows {chunk.rows} out of range")
@@ -826,7 +1150,19 @@ class BinaryWriter:
         for idx, (typ, col) in enumerate(zip(chunk.types, chunk.columns)):
             if len(col) != chunk.rows:
                 raise WireError(f"chunk column {idx} length {len(col)} != {chunk.rows}")
-            self.vector(typ, col, constant=(idx in chunk.constant_columns), _depth=0, _budget=_budget)
+            spec = chunk.vector_specs.get(idx)
+            if spec is None:
+                if idx in chunk.column_encodings:
+                    spec = VectorSpec(encoding=chunk.column_encodings[idx])
+                elif idx in chunk.constant_columns:
+                    spec = VectorSpec(encoding=VECTOR_CONSTANT)
+                else:
+                    spec = VectorSpec(encoding=VECTOR_FLAT)
+            elif idx in chunk.column_encodings and chunk.column_encodings[idx] != spec.encoding:
+                raise WireError(
+                    f"chunk column {idx} encoding {chunk.column_encodings[idx]} != vector_specs encoding {spec.encoding}"
+                )
+            self.vector(typ, col, spec=spec, _depth=0, _budget=_budget)
         self.end_object()
 
 
@@ -1081,21 +1417,62 @@ class BinaryReader:
         *,
         _depth: int = 0,
         _budget: list[int] | None = None,
-        _scale: int = 1,
-    ) -> tuple[list[Any], int]:
+        _row_weights: list[int] | None = None,
+    ) -> tuple[list[Any], int, set[int]]:
         if _depth > MAX_NESTING_DEPTH:
             raise WireError(f"vector nesting depth {_depth} exceeds max {MAX_NESTING_DEPTH}")
         if _budget is None:
             _budget = [MAX_CELLS]
-        self._consume_cells(rows * _scale, _budget)
-        encoding = self.optional_index(90, 0)
-        if encoding == 0:
-            count = rows
-        elif encoding == 2 and rows > 0:
-            count = 1
+        if rows < 0 or rows > MAX_CELLS:
+            raise WireError("result exceeds cell budget")
+        if _row_weights is not None:
+            if len(_row_weights) != rows:
+                raise WireError(f"internal row_weights mismatch {len(_row_weights)} != {rows}")
+            total_weight = sum(_row_weights)
         else:
-            raise WireError(f"unsupported vector encoding {encoding} for rows={rows}")
-        child_scale = rows * _scale if encoding == 2 else _scale
+            total_weight = rows
+        if total_weight > _budget[0]:
+            raise WireError("result exceeds cell budget")
+
+        encoding = self.optional_index(90, VECTOR_FLAT)
+        if encoding == VECTOR_SEQUENCE:
+            self._consume_cells(total_weight, _budget)
+            self.field(91)
+            seq_start = self.sleb()
+            self.field(92)
+            seq_increment = self.sleb()
+            self.end_object()
+            _validate_sequence(typ, rows, seq_start, seq_increment)
+            return [seq_start + i * seq_increment for i in range(rows)], encoding, {encoding}
+
+        sel_indices: tuple[int, ...] = ()
+        if encoding == VECTOR_FLAT:
+            self._consume_cells(total_weight, _budget)
+            count = rows
+            payload_weights = _row_weights
+        elif encoding == VECTOR_CONSTANT and rows > 0:
+            self._consume_cells(total_weight, _budget)
+            count = 1
+            payload_weights = [total_weight]
+        elif encoding == VECTOR_DICTIONARY:
+            self.field(91)
+            sel_blob = self.blob()
+            if len(sel_blob) != rows * 4:
+                raise WireError(f"incorrect dictionary selection vector size {len(sel_blob)} != {rows * 4}")
+            self.field(92)
+            dict_count = self.uleb()
+            if rows > 0 and dict_count == 0:
+                raise WireError("DICTIONARY_VECTOR requires dict_count > 0 when rows > 0")
+            if dict_count > MAX_CELLS or dict_count > _budget[0]:
+                raise WireError("result exceeds cell budget")
+            sel_indices = struct.unpack(f"<{rows}I", sel_blob)
+            payload_weights = _compute_dictionary_weights(sel_indices, dict_count, _row_weights, _budget[0])
+            self._consume_cells(sum(payload_weights), _budget)
+            count = dict_count
+        else:
+            enc_name = VECTOR_TYPE_NAMES.get(encoding, f"UNKNOWN({encoding})")
+            raise WireError(f"unsupported vector encoding {enc_name} ({encoding}) for rows={rows}")
+
         self.field(100)
         has_mask = self.bool()
         mask: bytes | None = None
@@ -1115,63 +1492,49 @@ class BinaryReader:
             if not has_mask or any(is_valid(i) for i in range(count)):
                 raise WireError("SQLNULL vector cannot contain non-null values")
 
+        encs_seen: set[int] = {encoding}
         values: list[Any] = []
         if isinstance(typ, StructType):
             self.field(103)
             child_count = self.uleb()
             if child_count != len(typ.fields):
                 raise WireError(f"STRUCT child vector count {child_count} != {len(typ.fields)}")
-            child_cols = [
-                self._vector_with_encoding(
-                    child_typ, count, _depth=_depth + 1, _budget=_budget, _scale=child_scale
-                )[0]
-                for _name, child_typ in typ.fields
-            ]
+            child_cols: list[list[Any]] = []
+            for _name, child_typ in typ.fields:
+                cvals, _, c_encs = self._vector_with_encoding(
+                    child_typ,
+                    count,
+                    _depth=_depth + 1,
+                    _budget=_budget,
+                    _row_weights=payload_weights,
+                )
+                child_cols.append(cvals)
+                encs_seen.update(c_encs)
             self.end_object()
             for i in range(count):
                 if not is_valid(i):
                     values.append(None)
                 else:
                     values.append({name: child_cols[c_idx][i] for c_idx, (name, _) in enumerate(typ.fields)})
-            return ([values[0]] * rows if encoding == 2 else values), encoding
-
-        if isinstance(typ, (ListType, MapType)):
+        elif isinstance(typ, (ListType, MapType)):
             self.field(104)
             list_size = self.uleb()
-            if list_size > MAX_CELLS or list_size * child_scale > _budget[0]:
+            if list_size > MAX_CELLS or list_size > _budget[0]:
                 raise WireError("result exceeds cell budget")
             entries = self._read_list_entries(count, list_size, is_valid)
-            total_slice_elements = 0
-            for i in range(count):
-                if is_valid(i):
-                    total_slice_elements += entries[i][1]
-                    if total_slice_elements * child_scale > _budget[0]:
-                        raise WireError("result exceeds cell budget")
-            if list_size == 0:
-                next_scale = child_scale
-            else:
-                diff = [0] * (list_size + 1)
-                for i in range(count):
-                    if is_valid(i):
-                        off, ln = entries[i]
-                        if ln > 0:
-                            diff[off] += 1
-                            diff[off + ln] -= 1
-                cur = 0
-                max_ref = 0
-                for j in range(list_size):
-                    cur += diff[j]
-                    if cur > max_ref:
-                        max_ref = cur
-                mult = max_ref if max_ref > 1 else 1
-                next_scale = min(MAX_CELLS + 1, child_scale * mult)
-            if list_size > 0 and list_size * next_scale > _budget[0]:
-                raise WireError("result exceeds cell budget")
+            child_weights = _compute_list_child_weights(
+                entries, list_size, is_valid, payload_weights, _budget[0]
+            )
             self.field(106)
             if isinstance(typ, ListType):
-                child_values, _ = self._vector_with_encoding(
-                    typ.child, list_size, _depth=_depth + 1, _budget=_budget, _scale=next_scale
+                child_values, _, c_encs = self._vector_with_encoding(
+                    typ.child,
+                    list_size,
+                    _depth=_depth + 1,
+                    _budget=_budget,
+                    _row_weights=child_weights,
                 )
+                encs_seen.update(c_encs)
                 self.end_object()
                 for i in range(count):
                     if not is_valid(i):
@@ -1180,13 +1543,14 @@ class BinaryReader:
                         offset, length = entries[i]
                         values.append(child_values[offset : offset + length])
             else:
-                child_structs, _ = self._vector_with_encoding(
+                child_structs, _, c_encs = self._vector_with_encoding(
                     StructType((("key", typ.key), ("value", typ.value))),
                     list_size,
                     _depth=_depth + 1,
                     _budget=_budget,
-                    _scale=next_scale,
+                    _row_weights=child_weights,
                 )
+                encs_seen.update(c_encs)
                 self.end_object()
                 for i in range(count):
                     if not is_valid(i):
@@ -1202,50 +1566,61 @@ class BinaryReader:
                             raise WireError("MAP key cannot be NULL")
                         pairs.append((k, elem["value"]))
                     values.append(pairs)
-            return ([values[0]] * rows if encoding == 2 else values), encoding
-
-        width = type_width(typ)
-        if width > 0:
-            self.field(102)
-            raw_len = self.uleb()
-            if raw_len != count * width:
-                raise WireError(f"incorrect fixed-width data size {raw_len} != {count * width}")
-            decimal_limit = 10**typ.width if isinstance(typ, DecimalType) else None
-            for i in range(count):
-                val = self._read_fixed_element(typ, width)
-                if not is_valid(i):
-                    values.append(None)
-                else:
-                    if decimal_limit is not None and abs(val) >= decimal_limit:
-                        assert isinstance(typ, DecimalType)
-                        raise WireError(
-                            f"DECIMAL value {val} out of range for DECIMAL({typ.width}, {typ.scale})"
-                        )
-                    values.append(val)
         else:
-            self.field(107)
-            byte_count = self.uleb()
-            self.field(108)
-            lengths_size = self.uleb()
-            if lengths_size != count * 4:
-                raise WireError(f"incorrect string lengths size {lengths_size} != {count * 4}")
-            lengths = [self.fixed_u(4) for _ in range(count)]
-            if sum(lengths) != byte_count:
-                raise WireError("string lengths sum mismatch")
-            self.field(109)
-            data_size = self.uleb()
-            if data_size != byte_count:
-                raise WireError("string data size mismatch")
-            for i, item_len in enumerate(lengths):
-                raw = self.take(item_len)
-                if not is_valid(i):
-                    values.append(None)
-                elif typ == TYPE_VARCHAR:
-                    values.append(raw.decode("utf-8"))
-                else:
-                    values.append(raw)
-        self.end_object()
-        return ([values[0]] * rows if encoding == 2 else values), encoding
+            width = type_width(typ)
+            if width > 0:
+                self.field(102)
+                raw_len = self.uleb()
+                if raw_len != count * width:
+                    raise WireError(f"incorrect fixed-width data size {raw_len} != {count * width}")
+                decimal_limit = 10**typ.width if isinstance(typ, DecimalType) else None
+                for i in range(count):
+                    val = self._read_fixed_element(typ, width)
+                    if not is_valid(i):
+                        values.append(None)
+                    else:
+                        if decimal_limit is not None and abs(val) >= decimal_limit:
+                            assert isinstance(typ, DecimalType)
+                            raise WireError(
+                                f"DECIMAL value {val} out of range for DECIMAL({typ.width}, {typ.scale})"
+                            )
+                        values.append(val)
+            else:
+                self.field(107)
+                byte_count = self.uleb()
+                if byte_count > MAX_MESSAGE_BYTES:
+                    raise WireError(f"string byte count {byte_count} exceeds budget")
+                self.field(108)
+                lengths_size = self.uleb()
+                if lengths_size != count * 4:
+                    raise WireError(f"incorrect string lengths size {lengths_size} != {count * 4}")
+                lengths = [self.fixed_u(4) for _ in range(count)]
+                if sum(lengths) != byte_count:
+                    raise WireError("string lengths sum mismatch")
+                self.field(109)
+                data_size = self.uleb()
+                if data_size != byte_count:
+                    raise WireError("string data size mismatch")
+                for i, item_len in enumerate(lengths):
+                    if not is_valid(i) and item_len != 0:
+                        raise WireError(f"null string entry {i} has non-zero length {item_len}")
+                    raw = self.take(item_len)
+                    if not is_valid(i):
+                        values.append(None)
+                    elif typ == TYPE_VARCHAR:
+                        try:
+                            values.append(raw.decode("utf-8"))
+                        except UnicodeDecodeError as exc:
+                            raise WireError(f"invalid UTF-8: {exc}") from exc
+                    else:
+                        values.append(raw)
+            self.end_object()
+
+        if encoding == VECTOR_CONSTANT:
+            return [values[0]] * rows, encoding, encs_seen
+        if encoding == VECTOR_DICTIONARY:
+            return [values[idx] for idx in sel_indices], encoding, encs_seen
+        return values, encoding, encs_seen
 
     def vector(
         self,
@@ -1255,7 +1630,7 @@ class BinaryReader:
         _depth: int = 0,
         _budget: list[int] | None = None,
     ) -> list[Any]:
-        values, _ = self._vector_with_encoding(typ, rows, _depth=_depth, _budget=_budget)
+        values, _, _ = self._vector_with_encoding(typ, rows, _depth=_depth, _budget=_budget)
         return values
 
     def chunk(self, *, _budget: list[int] | None = None) -> Chunk:
@@ -1278,13 +1653,24 @@ class BinaryReader:
             raise WireError(f"column vector count mismatch {vec_count} != {col_count}")
         columns: list[list[Any]] = []
         constant_columns: set[int] = set()
+        column_encodings: dict[int, int] = {}
+        all_encodings: set[int] = set()
         for idx, t in enumerate(types):
-            col, encoding = self._vector_with_encoding(t, rows, _depth=0, _budget=_budget)
+            col, encoding, vec_encs = self._vector_with_encoding(t, rows, _depth=0, _budget=_budget)
             columns.append(col)
-            if encoding == 2:
+            column_encodings[idx] = encoding
+            all_encodings.update(vec_encs)
+            if encoding == VECTOR_CONSTANT:
                 constant_columns.add(idx)
         self.end_object()
-        return Chunk(rows=rows, types=types, columns=columns, constant_columns=constant_columns)
+        return Chunk(
+            rows=rows,
+            types=types,
+            columns=columns,
+            constant_columns=constant_columns,
+            column_encodings=column_encodings,
+            all_encodings=all_encodings,
+        )
 
 
 def encode_message(message: Message) -> bytes:
@@ -1676,8 +2062,17 @@ def decode_trace_record(
         "client_query_id": req_msg.query if req_msg else None,
         "http": http_status,
     }
-    if isinstance(resp_body, (Prepared, Fetched)) and resp_body.types:
-        record["column_types"] = [type_name(t) for t in resp_body.types]
+    if isinstance(resp_body, (Prepared, Fetched)):
+        if resp_body.types:
+            record["column_types"] = [type_name(t) for t in resp_body.types]
+        if resp_body.chunks:
+            record["chunk_encodings"] = [
+                [ch.column_encodings.get(i, VECTOR_FLAT) for i in range(len(ch.types))]
+                for ch in resp_body.chunks
+            ]
+            record["vector_encodings"] = sorted(
+                {enc for ch in resp_body.chunks for enc in ch.all_encodings}
+            )
 
     if isinstance(resp_body, RemoteError):
         record["error"] = {
