@@ -28,6 +28,18 @@ fn wire_type(typ : @engine.LogicalType) -> @codec.Type raise ExecutionError {
     Timestamp => Timestamp
     Interval => Interval
     Null => SqlNull
+    List(inner) => List(wire_type(inner))
+    Struct(fields) => {
+      if fields.is_empty() {
+        raise Unsupported("empty STRUCT type")
+      }
+      let mapped = []
+      for field in fields {
+        mapped.push((field.name, wire_type(field.type_)))
+      }
+      Struct(mapped)
+    }
+    Map(key_type, value_type) => Map(wire_type(key_type), wire_type(value_type))
     _ => raise Unsupported("engine result type \{@debug.to_string(typ)}")
   }
 }
@@ -62,6 +74,32 @@ fn wire_value(
     (Timestamp, Timestamp(value)) => Signed(value)
     (Time, Temporal(kind=TimeMicros, value~, ..)) => Signed(value)
     (Interval, Interval(iv)) => Interval(iv.months, iv.days, iv.micros)
+    (List(inner), List(items)) => {
+      let mapped = []
+      for item in items {
+        mapped.push(wire_value(inner, item))
+      }
+      List(mapped)
+    }
+    (Struct(fields), Struct(row_fields)) if row_fields.length() ==
+      fields.length() => {
+      let mapped = []
+      for i in 0..<fields.length() {
+        mapped.push(wire_value(fields[i].1, row_fields[i].1))
+      }
+      Struct(mapped)
+    }
+    (Map(key_type, value_type), Map(entries)) => {
+      let mapped = []
+      for entry in entries {
+        let key = wire_value(key_type, entry.0)
+        if key == Null {
+          raise Sql("MAP key cannot be NULL")
+        }
+        mapped.push((key, wire_value(value_type, entry.1)))
+      }
+      Map(mapped)
+    }
     _ =>
       raise Unsupported(
         "engine value representation for \{@debug.to_string(typ)}",

@@ -555,3 +555,162 @@ test "DECIMAL(16/32/64/128), INTERVAL, and SQLNULL SQL execution over Quack byte
   assert_false(term.more)
   ignore(@transport.exchange_memory(c, s, c.disconnect(), 12L))
 }
+
+///|
+test "LIST, STRUCT, and MAP SQL execution, DDL, deferred FETCH, and refusals over Quack bytes" {
+  let c = @client.Client::new()
+  let s = @server.Server::new("secret", () => "local-session")
+  ignore(@transport.exchange_memory(c, s, c.connect("secret"), 0L))
+  let nested = @transport.exchange_memory(
+    c,
+    s,
+    c.query(
+      "SELECT [1, NULL, 2] AS lst, [] AS empty_lst, {'a': 1, 'b': NULL::VARCHAR} AS st, MAP(['a'], [1]) AS mp1, MAP([], []) AS empty_mp, [{'a': MAP(['k'], [INTERVAL '1 day']), 'd': 12.34::DECIMAL(4, 2)}] AS deep",
+    ),
+    1L,
+  ).unwrap()
+  @debug.assert_eq(nested.types, [
+    @codec.List(@codec.Integer),
+    @codec.List(@codec.SqlNull),
+    @codec.Struct([("a", @codec.Integer), ("b", @codec.Varchar)]),
+    @codec.Map(@codec.Varchar, @codec.Integer),
+    @codec.Map(@codec.SqlNull, @codec.SqlNull),
+    @codec.List(
+      @codec.Struct([
+        ("a", @codec.Map(@codec.Varchar, @codec.Interval)),
+        ("d", @codec.Decimal(4, 2)),
+      ]),
+    ),
+  ])
+  @debug.assert_eq(nested.chunks[0].columns, [
+    [@codec.List([@codec.Signed(1L), @codec.Null, @codec.Signed(2L)])],
+    [@codec.List([])],
+    [@codec.Struct([@codec.Signed(1L), @codec.Null])],
+    [@codec.Map([(@codec.Text("a"), @codec.Signed(1L))])],
+    [@codec.Map([])],
+    [
+      @codec.List([
+        @codec.Struct([
+          @codec.Map([(@codec.Text("k"), @codec.Interval(0, 1, 0L))]),
+          @codec.Decimal(0L, 1234UL),
+        ]),
+      ]),
+    ],
+  ])
+  let values = @transport.exchange_memory(
+    c,
+    s,
+    c.query(
+      "SELECT lst, st, mp FROM (VALUES ([1, 2], {'a': 1, 'b': 'x'}, MAP(['a'], [1])), (NULL::INTEGER[], NULL::STRUCT(a INTEGER, b VARCHAR), NULL::MAP(VARCHAR, INTEGER)), ([], {'a': NULL, 'b': 'y'}, MAP([], [])), ([NULL, 3], {'a': 4, 'b': NULL}, MAP(['b', 'c'], [NULL, 2]))) AS t(lst, st, mp)",
+    ),
+    2L,
+  ).unwrap()
+  @debug.assert_eq(values.chunks[0].columns, [
+    [
+      @codec.List([@codec.Signed(1L), @codec.Signed(2L)]),
+      @codec.Null,
+      @codec.List([]),
+      @codec.List([@codec.Null, @codec.Signed(3L)]),
+    ],
+    [
+      @codec.Struct([@codec.Signed(1L), @codec.Text("x")]),
+      @codec.Null,
+      @codec.Struct([@codec.Null, @codec.Text("y")]),
+      @codec.Struct([@codec.Signed(4L), @codec.Null]),
+    ],
+    [
+      @codec.Map([(@codec.Text("a"), @codec.Signed(1L))]),
+      @codec.Null,
+      @codec.Map([]),
+      @codec.Map([
+        (@codec.Text("b"), @codec.Null),
+        (@codec.Text("c"), @codec.Signed(2L)),
+      ]),
+    ],
+  ])
+  ignore(
+    @transport.exchange_memory(
+      c,
+      s,
+      c.query(
+        "CREATE TABLE nested_rows(id INTEGER, lst INTEGER[], st STRUCT(x INTEGER, y VARCHAR), mp MAP(VARCHAR, INTEGER))",
+      ),
+      3L,
+    ),
+  )
+  ignore(
+    @transport.exchange_memory(
+      c,
+      s,
+      c.query(
+        "INSERT INTO nested_rows VALUES (1, [10, NULL], {'x': 2, 'y': 'hi'}, MAP(['a'], [1])), (2, [], NULL, MAP([], []))",
+      ),
+      4L,
+    ),
+  )
+  let stored = @transport.exchange_memory(
+    c,
+    s,
+    c.query("SELECT lst, st, mp FROM nested_rows ORDER BY id"),
+    5L,
+  ).unwrap()
+  @debug.assert_eq(stored.chunks[0].columns, [
+    [@codec.List([@codec.Signed(10L), @codec.Null]), @codec.List([])],
+    [@codec.Struct([@codec.Signed(2L), @codec.Text("hi")]), @codec.Null],
+    [@codec.Map([(@codec.Text("a"), @codec.Signed(1L))]), @codec.Map([])],
+  ])
+  let empty = @transport.exchange_memory(
+    c,
+    s,
+    c.query("SELECT lst, st, mp FROM nested_rows WHERE false"),
+    6L,
+  ).unwrap()
+  @debug.assert_eq(empty.types, [
+    @codec.List(@codec.Integer),
+    @codec.Struct([("x", @codec.Integer), ("y", @codec.Varchar)]),
+    @codec.Map(@codec.Varchar, @codec.Integer),
+  ])
+  assert_true(empty.chunks.is_empty())
+  // Deferred FETCH over LIST, STRUCT, and MAP.
+  let deferred = @transport.exchange_memory(
+    c,
+    s,
+    c.query(
+      "SELECT [i::INTEGER, (i + 1)::INTEGER] AS lst, {'k': i::INTEGER} AS st, MAP([i::INTEGER], [i::VARCHAR]) AS mp FROM range(2050) AS t(i)",
+      inline_rows=Some(0UL),
+    ),
+    7L,
+  ).unwrap()
+  assert_true(deferred.more)
+  let b1 = @transport.exchange_memory(c, s, c.fetch(), 8L).unwrap()
+  assert_eq(b1.chunks[0].rows, 2048)
+  let b2 = @transport.exchange_memory(c, s, c.fetch(), 9L).unwrap()
+  assert_eq(b2.chunks[0].rows, 2)
+  @debug.assert_eq(b2.chunks[0].columns[0], [
+    @codec.List([@codec.Signed(2048L), @codec.Signed(2049L)]),
+    @codec.List([@codec.Signed(2049L), @codec.Signed(2050L)]),
+  ])
+  @debug.assert_eq(b2.chunks[0].columns[1], [
+    @codec.Struct([@codec.Signed(2048L)]),
+    @codec.Struct([@codec.Signed(2049L)]),
+  ])
+  @debug.assert_eq(b2.chunks[0].columns[2], [
+    @codec.Map([(@codec.Signed(2048L), @codec.Text("2048"))]),
+    @codec.Map([(@codec.Signed(2049L), @codec.Text("2049"))]),
+  ])
+  let term = @transport.exchange_memory(c, s, c.fetch(), 10L).unwrap()
+  assert_false(term.more)
+  // Unsupported / invalid nested SQL queries return Remote error and keep connection usable.
+  for
+    bad_sql in [
+      "SELECT ROW(1, 2)", "SELECT [1, 2]::INTEGER[2]", "SELECT struct_pack()", "SELECT MAP(['a', NULL], [1, 2])",
+    ] {
+    let err = Ok(@transport.exchange_memory(c, s, c.query(bad_sql), 11L)) catch {
+      e => Err(e)
+    }
+    assert_true(err is Err(@client.Remote(_)))
+  }
+  let ok_after = @transport.exchange_memory(c, s, c.query("SELECT 42"), 12L).unwrap()
+  @debug.assert_eq(ok_after.chunks[0].columns, [[@codec.Signed(42L)]])
+  ignore(@transport.exchange_memory(c, s, c.disconnect(), 13L))
+}

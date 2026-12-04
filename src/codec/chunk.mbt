@@ -20,6 +20,9 @@ pub(all) enum Type {
   Time
   Timestamp
   Interval
+  List(Type)
+  Struct(Array[(String, Type)])
+  Map(Type, Type)
 }
 
 ///|
@@ -35,6 +38,9 @@ pub(all) enum Value {
   Text(String)
   Binary(Bytes)
   Interval(Int32, Int32, Int64)
+  List(Array[Value])
+  Struct(Array[Value])
+  Map(Array[(Value, Value)])
 }
 
 ///|
@@ -108,6 +114,18 @@ fn logical_type_info_name(info_type : UInt64) -> String {
 }
 
 ///|
+fn unsupported_logical_type_name(id : UInt64) -> String? {
+  match id {
+    104UL => Some("ENUM")
+    107UL => Some("UNION")
+    108UL => Some("ARRAY")
+    109UL => Some("VARIANT")
+    110UL => Some("TUPLE")
+    _ => None
+  }
+}
+
+///|
 fn Type::wire(self : Type) -> UInt64 {
   match self {
     SqlNull => 1UL
@@ -129,6 +147,9 @@ fn Type::wire(self : Type) -> UInt64 {
     USmallInt => 29UL
     UInteger => 30UL
     UBigInt => 31UL
+    Struct(_) => 100UL
+    List(_) => 101UL
+    Map(_, _) => 102UL
   }
 }
 
@@ -150,26 +171,101 @@ fn Type::width(self : Type) -> Int32 {
         16
       }
     Interval => 16
-    Varchar | Blob => 0
+    Varchar | Blob | List(_) | Struct(_) | Map(_, _) => 0
   }
 }
 
 ///|
-fn Reader::logical_type(self : Reader) -> Type raise WireError {
+fn validate_type_depth(typ : Type, depth : Int32) -> Unit raise WireError {
+  if depth > max_nesting_depth {
+    raise Limit("logical type nesting exceeds limit")
+  }
+  match typ {
+    Decimal(width, scale) => validate_decimal(width, scale)
+    List(child) => validate_type_depth(child, depth + 1)
+    Struct(fields) => {
+      if fields.is_empty() {
+        raise Malformed("STRUCT type must have at least one field")
+      }
+      if fields.length() > max_columns {
+        raise Limit("STRUCT field count exceeds limit")
+      }
+      for field in fields {
+        validate_type_depth(field.1, depth + 1)
+      }
+    }
+    Map(key_type, value_type) =>
+      validate_type_depth(
+        Struct([("key", key_type), ("value", value_type)]),
+        depth + 1,
+      )
+    _ => ()
+  }
+}
+
+///|
+fn Reader::logical_type_depth(
+  self : Reader,
+  depth : Int32,
+) -> Type raise WireError {
+  if depth > max_nesting_depth {
+    raise Limit("logical type nesting exceeds limit")
+  }
   self.field(100)
   let id = self.uleb()
-  let decimal_info : (Int32, Int32)? = if self.optional(101) && self.bool() {
+  let parsed_info : Type? = if self.optional(101) && self.bool() {
     self.field(100)
     let info_type = self.uleb()
-    if info_type != 2UL {
-      let name = logical_type_info_name(info_type)
-      if id == 21UL && info_type <= 13UL {
-        raise Malformed("DECIMAL requires DECIMAL_TYPE_INFO, found \{name}")
-      }
-      raise Unsupported("logical type metadata \{name}")
+    let info_name = logical_type_info_name(info_type)
+    if unsupported_logical_type_name(id) is Some(name) {
+      raise Unsupported("logical type \{name} (\{id}) metadata \{info_name}")
     }
-    if id != 21UL {
-      raise Malformed("DECIMAL_TYPE_INFO for non-DECIMAL type \{id}")
+    let expected_info : UInt64? = match id {
+      21UL => Some(2UL)
+      100UL => Some(5UL)
+      101UL | 102UL => Some(4UL)
+      1UL
+      | 10UL
+      | 11UL
+      | 12UL
+      | 13UL
+      | 14UL
+      | 15UL
+      | 16UL
+      | 19UL
+      | 22UL
+      | 23UL
+      | 25UL
+      | 26UL
+      | 27UL
+      | 28UL
+      | 29UL
+      | 30UL
+      | 31UL => None
+      _ => raise Unsupported("logical type \{id} metadata \{info_name}")
+    }
+    if expected_info != Some(info_type) {
+      match (id, info_type) {
+        (21UL, _) if info_type <= 13UL =>
+          raise Malformed(
+            "DECIMAL requires DECIMAL_TYPE_INFO, found \{info_name}",
+          )
+        (100UL, _) if info_type <= 13UL =>
+          raise Malformed(
+            "STRUCT requires STRUCT_TYPE_INFO, found \{info_name}",
+          )
+        (101UL | 102UL, _) if info_type <= 13UL =>
+          raise Malformed(
+            "LIST/MAP requires LIST_TYPE_INFO, found \{info_name}",
+          )
+        (_, 2UL) =>
+          raise Malformed("DECIMAL_TYPE_INFO for non-DECIMAL type \{id}")
+        (_, 4UL) =>
+          raise Malformed("LIST_TYPE_INFO for non-LIST/MAP type \{id}")
+        (_, 5UL) =>
+          raise Malformed("STRUCT_TYPE_INFO for non-STRUCT type \{id}")
+        _ => raise Unsupported("logical type metadata \{info_name}")
+      }
     }
     let type_alias = self.optional_text(101)
     if type_alias != "" {
@@ -178,60 +274,152 @@ fn Reader::logical_type(self : Reader) -> Type raise WireError {
     if self.optional(103) && self.bool() {
       raise Unsupported("extension_info in LogicalTypeInfo")
     }
-    let raw_width = self.optional_index(200, 0UL)
-    let raw_scale = self.optional_index(201, 0UL)
-    self.field(end_object)
-    if raw_width < 1UL || raw_width > 38UL || raw_scale > raw_width {
-      raise Malformed("invalid DECIMAL(\{raw_width}, \{raw_scale})")
+    let result : Type = match info_type {
+      2UL => {
+        let raw_width = self.optional_index(200, 0UL)
+        let raw_scale = self.optional_index(201, 0UL)
+        if raw_width < 1UL || raw_width > 38UL || raw_scale > raw_width {
+          raise Malformed("invalid DECIMAL(\{raw_width}, \{raw_scale})")
+        }
+        Decimal(raw_width.to_int(), raw_scale.to_int())
+      }
+      4UL => {
+        self.field(200)
+        let child_type = self.logical_type_depth(depth + 1)
+        if id == 101UL {
+          List(child_type)
+        } else {
+          match child_type {
+            Struct([("key", key_type), ("value", value_type)]) =>
+              Map(key_type, value_type)
+            _ => raise Malformed("MAP type requires STRUCT(key, value) child")
+          }
+        }
+      }
+      5UL => {
+        let field_count = if self.optional(200) {
+          self.count(max_columns)
+        } else {
+          0
+        }
+        if field_count == 0 {
+          raise Malformed("STRUCT type must have at least one field")
+        }
+        let fields = []
+        for _ in 0..<field_count {
+          let name = self.optional_text(0)
+          self.field(1)
+          let field_type = self.logical_type_depth(depth + 1)
+          self.field(end_object)
+          fields.push((name, field_type))
+        }
+        Struct(fields)
+      }
+      _ => abort("unreachable")
     }
-    Some((raw_width.to_int(), raw_scale.to_int()))
+    self.field(end_object)
+    Some(result)
   } else {
     None
   }
   self.field(end_object)
-  match id {
-    1UL => SqlNull
-    10UL => Boolean
-    11UL => TinyInt
-    12UL => SmallInt
-    13UL => Integer
-    14UL => BigInt
-    15UL => Date
-    16UL => Time
-    19UL => Timestamp
-    21UL =>
-      match decimal_info {
-        Some((width, scale)) => Decimal(width, scale)
-        None => raise Malformed("DECIMAL type missing DecimalTypeInfo")
+  match (id, parsed_info) {
+    (1UL, None) => SqlNull
+    (10UL, None) => Boolean
+    (11UL, None) => TinyInt
+    (12UL, None) => SmallInt
+    (13UL, None) => Integer
+    (14UL, None) => BigInt
+    (15UL, None) => Date
+    (16UL, None) => Time
+    (19UL, None) => Timestamp
+    (21UL, Some(typ)) => typ
+    (21UL, None) => raise Malformed("DECIMAL type missing DecimalTypeInfo")
+    (22UL, None) => Float
+    (23UL, None) => Double
+    (25UL, None) => Varchar
+    (26UL, None) => Blob
+    (27UL, None) => Interval
+    (28UL, None) => UTinyInt
+    (29UL, None) => USmallInt
+    (30UL, None) => UInteger
+    (31UL, None) => UBigInt
+    (100UL, Some(typ)) => typ
+    (100UL, None) => raise Malformed("STRUCT type missing StructTypeInfo")
+    (101UL | 102UL, Some(typ)) => typ
+    (101UL | 102UL, None) =>
+      raise Malformed("LIST/MAP type missing ListTypeInfo")
+    _ =>
+      match unsupported_logical_type_name(id) {
+        Some(name) => raise Unsupported("logical type \{name} (\{id})")
+        None => raise Unsupported("logical type \{id}")
       }
-    22UL => Float
-    23UL => Double
-    25UL => Varchar
-    26UL => Blob
-    27UL => Interval
-    28UL => UTinyInt
-    29UL => USmallInt
-    30UL => UInteger
-    31UL => UBigInt
-    _ => raise Unsupported("logical type \{id}")
   }
 }
 
 ///|
-fn Writer::logical_type(self : Writer, typ : Type) -> Unit raise WireError {
+fn Reader::logical_type(self : Reader) -> Type raise WireError {
+  self.logical_type_depth(0)
+}
+
+///|
+fn Writer::write_logical_type(
+  self : Writer,
+  typ : Type,
+) -> Unit raise WireError {
   self.index_field(100, typ.wire())
-  if typ is Decimal(width, scale) {
-    validate_decimal(width, scale)
-    self.field(101)
-    self.fixed(1UL, 1)
-    self.index_field(100, 2UL)
-    self.index_field(200, width.to_uint64())
-    if scale > 0 {
-      self.index_field(201, scale.to_uint64())
+  match typ {
+    Decimal(width, scale) => {
+      self.field(101)
+      self.fixed(1UL, 1)
+      self.index_field(100, 2UL)
+      self.index_field(200, width.to_uint64())
+      if scale > 0 {
+        self.index_field(201, scale.to_uint64())
+      }
+      self.field(end_object)
     }
-    self.field(end_object)
+    List(child) => {
+      self.field(101)
+      self.fixed(1UL, 1)
+      self.index_field(100, 4UL)
+      self.field(200)
+      self.write_logical_type(child)
+      self.field(end_object)
+    }
+    Map(key_type, value_type) => {
+      self.field(101)
+      self.fixed(1UL, 1)
+      self.index_field(100, 4UL)
+      self.field(200)
+      self.write_logical_type(
+        Struct([("key", key_type), ("value", value_type)]),
+      )
+      self.field(end_object)
+    }
+    Struct(fields) => {
+      self.field(101)
+      self.fixed(1UL, 1)
+      self.index_field(100, 5UL)
+      self.index_field(200, fields.length().to_uint64())
+      for field in fields {
+        self.field(0)
+        self.blob(@utf8.encode(field.0)[:])
+        self.field(1)
+        self.write_logical_type(field.1)
+        self.field(end_object)
+      }
+      self.field(end_object)
+    }
+    _ => ()
   }
   self.field(end_object)
+}
+
+///|
+fn Writer::logical_type(self : Writer, typ : Type) -> Unit raise WireError {
+  validate_type_depth(typ, 0)
+  self.write_logical_type(typ)
 }
 
 ///|
@@ -254,8 +442,14 @@ fn scalar_from_bits(typ : Type, bits : UInt64) -> Value raise WireError {
     UTinyInt | USmallInt | UInteger | UBigInt => Unsigned(bits)
     TinyInt | SmallInt | Integer | BigInt | Date | Time | Timestamp =>
       Signed(signed(bits, typ.width()))
-    SqlNull | Decimal(_, _) | Interval | Varchar | Blob =>
-      raise Malformed("unexpected fixed-width value")
+    SqlNull
+    | Decimal(_, _)
+    | Interval
+    | Varchar
+    | Blob
+    | List(_)
+    | Struct(_)
+    | Map(_, _) => raise Malformed("unexpected fixed-width value")
   }
 }
 
@@ -388,14 +582,34 @@ fn Writer::fixed_scalar(
 }
 
 ///|
-fn Reader::vector(
+fn list_child_type(typ : Type) -> Type {
+  match typ {
+    List(child) => child
+    Map(key_type, val_type) => Struct([("key", key_type), ("value", val_type)])
+    _ => abort("unreachable")
+  }
+}
+
+///|
+fn Reader::read_vector(
   self : Reader,
   typ : Type,
   rows : Int32,
+  remaining : Ref[Int32],
+  depth : Int32,
+  scale : Int32,
 ) -> Array[Value] raise WireError {
-  if typ is Decimal(dec_width, scale) {
-    validate_decimal(dec_width, scale)
+  if depth > max_nesting_depth {
+    raise Limit("vector nesting exceeds limit")
   }
+  if typ is Decimal(dec_width, dec_scale) {
+    validate_decimal(dec_width, dec_scale)
+  }
+  let expanded = rows.to_int64() * scale.to_int64()
+  if expanded > remaining.val.to_int64() {
+    raise Limit("result exceeds cell budget")
+  }
+  remaining.val -= expanded.to_int()
   let encoding = self.optional_index(90, 0UL)
   // A constant vector reuses the flat payload in the same object.
   let count = match encoding {
@@ -403,6 +617,7 @@ fn Reader::vector(
     2UL if rows > 0 => 1
     _ => raise Unsupported("vector encoding \{encoding}")
   }
+  let child_scale = if encoding == 2UL { expanded.to_int() } else { scale }
   self.field(100)
   let mask = if self.bool() {
     self.field(101)
@@ -421,50 +636,144 @@ fn Reader::vector(
     }
   }
   let values = []
-  let width = typ.width()
-  if width > 0 {
-    self.field(102)
-    if self.count(max_message_bytes) != count * width {
-      raise Malformed("incorrect fixed-width data size")
-    }
-    for i in 0..<count {
-      values.push(self.fixed_scalar(typ, width, valid(i)))
-    }
-  } else {
-    self.field(107)
-    let byte_count = self.count(max_message_bytes)
-    self.field(108)
-    if self.count(max_message_bytes) != count * 4 {
-      raise Malformed("incorrect string lengths size")
-    }
-    let lengths = Array::make(count, 0)
-    let mut remaining = byte_count
-    for i in 0..<count {
-      let length = self.fixed(4)
-      if length > remaining.to_uint64() || (!valid(i) && length != 0UL) {
-        raise Malformed("incorrect string data length")
+  match typ {
+    Struct(fields) => {
+      if fields.is_empty() {
+        raise Malformed("STRUCT type must have at least one field")
       }
-      lengths[i] = length.to_int()
-      remaining -= lengths[i]
-    }
-    if remaining != 0 {
-      raise Malformed("incorrect string data total")
-    }
-    self.field(109)
-    if self.count(max_message_bytes) != byte_count {
-      raise Malformed("incorrect string data size")
-    }
-    for i in 0..<count {
-      let data = self.take(lengths[i])
-      values.push(
+      self.field(103)
+      let child_count = self.uleb()
+      if child_count != fields.length().to_uint64() {
+        raise Malformed("STRUCT child vector count mismatch")
+      }
+      let child_columns = []
+      for field in fields {
+        child_columns.push(
+          self.read_vector(field.1, count, remaining, depth + 1, child_scale),
+        )
+      }
+      for i in 0..<count {
         if !valid(i) {
-          Null
-        } else if typ == Varchar {
-          Text(decode_utf8(data))
+          values.push(Null)
         } else {
-          Binary(data.to_owned())
-        },
+          values.push(
+            Struct(Array::makei(fields.length(), k => child_columns[k][i])),
+          )
+        }
+      }
+    }
+    List(_) | Map(_, _) => {
+      self.field(104)
+      let list_size = self.count(max_cells)
+      self.field(105)
+      let entry_count = self.uleb()
+      if entry_count != count.to_uint64() {
+        raise Malformed("list entry count mismatch")
+      }
+      let entries : Array[(Int32, Int32)] = []
+      let limit = list_size.to_uint64()
+      for i in 0..<count {
+        self.field(100)
+        let offset = self.uleb()
+        self.field(101)
+        let length = self.uleb()
+        self.field(end_object)
+        if valid(i) {
+          if offset > limit || length > limit - offset {
+            raise Malformed("list entry out of range")
+          }
+          entries.push((offset.to_int(), length.to_int()))
+        } else {
+          entries.push((0, 0))
+        }
+      }
+      self.field(106)
+      let child_values = self.read_vector(
+        list_child_type(typ),
+        list_size,
+        remaining,
+        depth + 1,
+        child_scale,
       )
+      for i in 0..<count {
+        if !valid(i) {
+          values.push(Null)
+        } else {
+          let (offset, length) = entries[i]
+          match typ {
+            List(_) =>
+              values.push(
+                List(Array::makei(length, j => child_values[offset + j])),
+              )
+            Map(_, _) => {
+              let pairs = []
+              for j in 0..<length {
+                match child_values[offset + j] {
+                  Struct([key, val]) => {
+                    if key == Null {
+                      raise Malformed("MAP key cannot be NULL")
+                    }
+                    pairs.push((key, val))
+                  }
+                  _ =>
+                    raise Malformed(
+                      "MAP entry must be a non-null STRUCT(key, value)",
+                    )
+                }
+              }
+              values.push(Map(pairs))
+            }
+            _ => abort("unreachable")
+          }
+        }
+      }
+    }
+    Varchar | Blob => {
+      self.field(107)
+      let byte_count = self.count(max_message_bytes)
+      self.field(108)
+      if self.count(max_message_bytes) != count * 4 {
+        raise Malformed("incorrect string lengths size")
+      }
+      let lengths = Array::make(count, 0)
+      let mut bytes_left = byte_count
+      for i in 0..<count {
+        let length = self.fixed(4)
+        if length > bytes_left.to_uint64() || (!valid(i) && length != 0UL) {
+          raise Malformed("incorrect string data length")
+        }
+        lengths[i] = length.to_int()
+        bytes_left -= lengths[i]
+      }
+      if bytes_left != 0 {
+        raise Malformed("incorrect string data total")
+      }
+      self.field(109)
+      if self.count(max_message_bytes) != byte_count {
+        raise Malformed("incorrect string data size")
+      }
+      for i in 0..<count {
+        let data = self.take(lengths[i])
+        values.push(
+          if !valid(i) {
+            Null
+          } else if typ == Varchar {
+            Text(decode_utf8(data))
+          } else {
+            Binary(data.to_owned())
+          },
+        )
+      }
+    }
+    _ => {
+      let width = typ.width()
+      self.field(102)
+      if self.count(max_message_bytes) != count * width {
+        raise Malformed("incorrect fixed-width data size")
+      }
+      for i in 0..<count {
+        values.push(self.fixed_scalar(typ, width, valid(i)))
+      }
     }
   }
   self.field(end_object)
@@ -476,14 +785,34 @@ fn Reader::vector(
 }
 
 ///|
-fn Writer::vector(
+fn Reader::vector(
+  self : Reader,
+  typ : Type,
+  rows : Int32,
+  budget? : Ref[Int32],
+) -> Array[Value] raise WireError {
+  let remaining = match budget {
+    Some(r) => r
+    None => Ref(max_cells)
+  }
+  self.read_vector(typ, rows, remaining, 0, 1)
+}
+
+///|
+fn Writer::write_vector(
   self : Writer,
   typ : Type,
   values : Array[Value],
+  remaining : Ref[Int32],
+  depth : Int32,
 ) -> Unit raise WireError {
-  if typ is Decimal(dec_width, scale) {
-    validate_decimal(dec_width, scale)
+  if depth > max_nesting_depth {
+    raise Limit("vector nesting exceeds limit")
   }
+  if values.length() > remaining.val {
+    raise Limit("result exceeds cell budget")
+  }
+  remaining.val -= values.length()
   self.field(100)
   let has_null = values.any(value => value == Null)
   self.fixed(if has_null { 1UL } else { 0UL }, 1)
@@ -501,37 +830,115 @@ fn Writer::vector(
       self.fixed(byte.to_uint64(), 1)
     }
   }
-  let width = typ.width()
-  if width > 0 {
-    self.index_field(102, (width * values.length()).to_uint64())
-    for value in values {
-      self.fixed_scalar(typ, width, value)
-    }
-  } else {
-    let strings = []
-    let mut size = 0
-    for value in values {
-      let bytes = match (typ, value) {
-        (_, Null) => b""
-        (Varchar, Text(value)) => @utf8.encode(value)
-        (Blob, Binary(value)) => value
-        _ => raise Malformed("value does not match variable-width column type")
+  match typ {
+    Struct(fields) => {
+      let child_cols = Array::makei(fields.length(), _ => [])
+      for value in values {
+        match value {
+          Null =>
+            for k in 0..<fields.length() {
+              child_cols[k].push(Null)
+            }
+          Struct(row_values) => {
+            if row_values.length() != fields.length() {
+              raise Malformed("STRUCT field count mismatch")
+            }
+            for k in 0..<fields.length() {
+              child_cols[k].push(row_values[k])
+            }
+          }
+          _ => raise Malformed("value does not match STRUCT column type")
+        }
       }
-      if bytes.length() > max_message_bytes - size - self.bytes.length() {
-        raise Limit("string vector exceeds byte budget")
+      self.index_field(103, fields.length().to_uint64())
+      for k in 0..<fields.length() {
+        self.write_vector(fields[k].1, child_cols[k], remaining, depth + 1)
       }
-      size += bytes.length()
-      strings.push(bytes)
     }
-    self.index_field(107, size.to_uint64())
-    self.index_field(108, (strings.length() * 4).to_uint64())
-    for bytes in strings {
-      self.fixed(bytes.length().to_uint64(), 4)
+    List(_) | Map(_, _) => {
+      let entries : Array[(Int32, Int32)] = []
+      let flat_children : Array[Value] = []
+      for value in values {
+        match (typ, value) {
+          (_, Null) => entries.push((0, 0))
+          (List(_), List(items)) => {
+            let offset = flat_children.length()
+            if items.length() > max_cells - offset {
+              raise Limit("list vector exceeds cell budget")
+            }
+            for item in items {
+              flat_children.push(item)
+            }
+            entries.push((offset, items.length()))
+          }
+          (Map(_, _), Map(pairs)) => {
+            let offset = flat_children.length()
+            if pairs.length() > max_cells - offset {
+              raise Limit("map vector exceeds cell budget")
+            }
+            for pair in pairs {
+              if pair.0 == Null {
+                raise Malformed("MAP key cannot be NULL")
+              }
+              flat_children.push(Struct([pair.0, pair.1]))
+            }
+            entries.push((offset, pairs.length()))
+          }
+          _ => raise Malformed("value does not match LIST/MAP column type")
+        }
+      }
+      self.index_field(104, flat_children.length().to_uint64())
+      self.index_field(105, entries.length().to_uint64())
+      for entry in entries {
+        self.index_field(100, entry.0.to_uint64())
+        self.index_field(101, entry.1.to_uint64())
+        self.field(end_object)
+      }
+      if self.bytes.length() > max_message_bytes {
+        raise Limit("message exceeds byte budget")
+      }
+      self.field(106)
+      self.write_vector(
+        list_child_type(typ),
+        flat_children,
+        remaining,
+        depth + 1,
+      )
     }
-    self.index_field(109, size.to_uint64())
-    for bytes in strings {
-      for byte in bytes {
-        self.bytes.push(byte)
+    Varchar | Blob => {
+      let strings = []
+      let mut size = 0
+      for value in values {
+        let bytes = match (typ, value) {
+          (_, Null) => b""
+          (Varchar, Text(value)) => @utf8.encode(value)
+          (Blob, Binary(value)) => value
+          _ =>
+            raise Malformed("value does not match variable-width column type")
+        }
+        if bytes.length() > max_message_bytes - size - self.bytes.length() {
+          raise Limit("string vector exceeds byte budget")
+        }
+        size += bytes.length()
+        strings.push(bytes)
+      }
+      self.index_field(107, size.to_uint64())
+      self.index_field(108, (strings.length() * 4).to_uint64())
+      for bytes in strings {
+        self.fixed(bytes.length().to_uint64(), 4)
+      }
+      self.index_field(109, size.to_uint64())
+      for bytes in strings {
+        for byte in bytes {
+          self.bytes.push(byte)
+        }
+      }
+    }
+    _ => {
+      let width = typ.width()
+      self.index_field(102, (width * values.length()).to_uint64())
+      for value in values {
+        self.fixed_scalar(typ, width, value)
       }
     }
   }
@@ -539,6 +946,23 @@ fn Writer::vector(
   if self.bytes.length() > max_message_bytes {
     raise Limit("message exceeds byte budget")
   }
+}
+
+///|
+fn Writer::vector(
+  self : Writer,
+  typ : Type,
+  values : Array[Value],
+  budget? : Ref[Int32],
+) -> Unit raise WireError {
+  let remaining = match budget {
+    Some(r) => r
+    None => {
+      validate_type_depth(typ, 0)
+      Ref(max_cells)
+    }
+  }
+  self.write_vector(typ, values, remaining, 0)
 }
 
 ///|
@@ -552,6 +976,9 @@ let max_cells : Int32 = 524288
 
 ///|
 let max_chunk_rows : Int32 = 2048
+
+///|
+let max_nesting_depth : Int32 = 16
 
 ///|
 fn Reader::chunk(
@@ -580,9 +1007,10 @@ fn Reader::chunk(
   if self.count(max_columns) != types.length() {
     raise Malformed("chunk column count mismatch")
   }
+  let remaining : Ref[Int32] = Ref(budget)
   let columns = []
   for typ in types {
-    columns.push(self.vector(typ, rows))
+    columns.push(self.vector(typ, rows, budget=remaining))
   }
   self.field(end_object)
   (types, { rows, columns, })
@@ -605,11 +1033,12 @@ fn Writer::chunk(
     self.logical_type(typ)
   }
   self.index_field(102, types.length().to_uint64())
+  let remaining : Ref[Int32] = Ref(max_cells)
   for index, column in chunk.columns {
     if column.length() != chunk.rows {
       raise Malformed("chunk column length mismatch")
     }
-    self.vector(types[index], column)
+    self.vector(types[index], column, budget=remaining)
   }
   self.field(end_object)
 }
