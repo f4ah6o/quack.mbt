@@ -1,5 +1,6 @@
 import {
   "f4ah6o/duckdb/engine",
   "f4ah6o/quack/codec",
+  "moonbitlang/core/bigint",
   "moonbitlang/core/debug",
 }
