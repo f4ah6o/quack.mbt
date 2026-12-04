@@ -16,6 +16,7 @@ MAX_COLUMNS = 256
 MAX_CHUNKS = 64
 MAX_CELLS = 524288
 MAX_CHUNK_ROWS = 2048
+MAX_NESTING_DEPTH = 16
 
 MSG_CONNECTION_REQUEST = 1
 MSG_CONNECTION_RESPONSE = 2
@@ -68,6 +69,14 @@ TYPE_UTINYINT = 28
 TYPE_USMALLINT = 29
 TYPE_UINTEGER = 30
 TYPE_UBIGINT = 31
+TYPE_STRUCT = 100
+TYPE_LIST = 101
+TYPE_MAP = 102
+TYPE_ENUM = 104
+TYPE_UNION = 107
+TYPE_ARRAY = 108
+TYPE_VARIANT = 109
+TYPE_TUPLE = 110
 
 TYPE_INFO_INVALID = 0
 TYPE_INFO_GENERIC = 1
@@ -160,7 +169,38 @@ class DecimalType:
             raise WireError(f"invalid DECIMAL({self.width}, {self.scale})")
 
 
-LogicalType = int | DecimalType
+@dataclass(frozen=True)
+class ListType:
+    """Parameterized SQL LIST logical type (`child[]`)."""
+
+    child: LogicalType
+
+
+@dataclass(frozen=True)
+class StructType:
+    """Parameterized SQL STRUCT logical type with ordered named fields."""
+
+    fields: tuple[tuple[str, LogicalType], ...]
+
+    def __post_init__(self) -> None:
+        normalized = tuple((name, typ) for name, typ in self.fields)
+        if not normalized:
+            raise WireError("STRUCT must have at least one field")
+        for name, _typ in normalized:
+            if not isinstance(name, str):
+                raise WireError(f"STRUCT field name must be str, got {name!r}")
+        object.__setattr__(self, "fields", normalized)
+
+
+@dataclass(frozen=True)
+class MapType:
+    """Parameterized SQL MAP(key, value) logical type."""
+
+    key: LogicalType
+    value: LogicalType
+
+
+LogicalType = int | DecimalType | ListType | StructType | MapType
 
 
 @dataclass(frozen=True)
@@ -194,7 +234,9 @@ def decimal_physical_width(width: int) -> int:
 
 
 def type_width(typ: LogicalType) -> int:
-    """Return fixed physical byte width for a LogicalType (0 for variable-width)."""
+    """Return fixed physical byte width for a scalar LogicalType (0 for variable-width)."""
+    if isinstance(typ, (ListType, StructType, MapType)):
+        raise WireError(f"nested logical type {type_name(typ)} has no scalar width")
     if isinstance(typ, DecimalType):
         return decimal_physical_width(typ.width)
     if typ not in TYPE_WIDTHS:
@@ -206,6 +248,13 @@ def type_name(typ: LogicalType) -> str:
     """Return canonical type name for diagnostics and traces."""
     if isinstance(typ, DecimalType):
         return f"DECIMAL({typ.width},{typ.scale})"
+    if isinstance(typ, ListType):
+        return f"LIST({type_name(typ.child)})"
+    if isinstance(typ, StructType):
+        inner = ", ".join(f"{name}: {type_name(ftyp)}" for name, ftyp in typ.fields)
+        return f"STRUCT({inner})"
+    if isinstance(typ, MapType):
+        return f"MAP({type_name(typ.key)}, {type_name(typ.value)})"
     return TYPE_NAMES.get(typ, f"UNKNOWN({typ})")
 
 
@@ -467,7 +516,25 @@ class BinaryWriter:
         self.sleb(qid.upper)
         self.uleb(qid.lower)
 
-    def logical_type(self, typ: LogicalType) -> None:
+    def _write_struct_type_info(
+        self,
+        fields: tuple[tuple[str, LogicalType], ...],
+        *,
+        _depth: int,
+    ) -> None:
+        self.index_field(100, TYPE_INFO_STRUCT)
+        self.index_field(200, len(fields))
+        for name, child_typ in fields:
+            self.field(0)
+            self.text(name)
+            self.field(1)
+            self.logical_type(child_typ, _depth=_depth + 1)
+            self.end_object()
+        self.end_object()
+
+    def logical_type(self, typ: LogicalType, *, _depth: int = 0) -> None:
+        if _depth > MAX_NESTING_DEPTH:
+            raise WireError(f"logical type nesting depth {_depth} exceeds max {MAX_NESTING_DEPTH}")
         if isinstance(typ, DecimalType):
             self.index_field(100, TYPE_DECIMAL)
             self.field(101)
@@ -476,6 +543,39 @@ class BinaryWriter:
             self.index_field(200, typ.width)
             if typ.scale != 0:
                 self.index_field(201, typ.scale)
+            self.end_object()
+            self.end_object()
+            return
+        if isinstance(typ, StructType):
+            self.index_field(100, TYPE_STRUCT)
+            self.field(101)
+            self.bool(True)
+            self._write_struct_type_info(typ.fields, _depth=_depth)
+            self.end_object()
+            return
+        if isinstance(typ, ListType):
+            self.index_field(100, TYPE_LIST)
+            self.field(101)
+            self.bool(True)
+            self.index_field(100, TYPE_INFO_LIST)
+            self.field(200)
+            self.logical_type(typ.child, _depth=_depth + 1)
+            self.end_object()
+            self.end_object()
+            return
+        if isinstance(typ, MapType):
+            if _depth + 1 > MAX_NESTING_DEPTH:
+                raise WireError(f"logical type nesting depth {_depth + 1} exceeds max {MAX_NESTING_DEPTH}")
+            self.index_field(100, TYPE_MAP)
+            self.field(101)
+            self.bool(True)
+            self.index_field(100, TYPE_INFO_LIST)
+            self.field(200)
+            self.index_field(100, TYPE_STRUCT)
+            self.field(101)
+            self.bool(True)
+            self._write_struct_type_info((("key", typ.key), ("value", typ.value)), _depth=_depth + 1)
+            self.end_object()
             self.end_object()
             self.end_object()
             return
@@ -545,16 +645,57 @@ class BinaryWriter:
             raise WireError(f"signed value {value!r} out of {width}-byte range")
         self.fixed_s(value, width)
 
-    def vector(self, typ: LogicalType, values: list[Any], *, constant: bool = False) -> None:
+    def _consume_cells(self, count: int, budget: list[int]) -> None:
+        if count < 0 or count > budget[0]:
+            raise WireError("result exceeds cell budget")
+        budget[0] -= count
+
+    def _write_list_layout(
+        self,
+        entries: list[tuple[int, int]],
+        child_type: LogicalType,
+        child_values: list[Any],
+        *,
+        _depth: int,
+        _budget: list[int],
+    ) -> None:
+        list_size = len(child_values)
+        self.index_field(104, list_size)
+        self.index_field(105, len(entries))
+        for offset, length in entries:
+            self.index_field(100, offset)
+            self.index_field(101, length)
+            self.end_object()
+        self.field(106)
+        self.vector(child_type, child_values, constant=False, _depth=_depth, _budget=_budget)
+
+    def vector(
+        self,
+        typ: LogicalType,
+        values: list[Any],
+        *,
+        constant: bool = False,
+        _depth: int = 0,
+        _budget: list[int] | None = None,
+        _scale: int = 1,
+    ) -> None:
+        if _depth > MAX_NESTING_DEPTH:
+            raise WireError(f"vector nesting depth {_depth} exceeds max {MAX_NESTING_DEPTH}")
+        if _budget is None:
+            _budget = [MAX_CELLS]
         if constant:
             if not values:
                 raise WireError("cannot encode 0-row vector as CONSTANT_VECTOR")
             first = values[0]
             if any(v != first for v in values):
                 raise WireError("CONSTANT_VECTOR requires all rows to be equal")
+            child_scale = len(values) * _scale
+            if child_scale > _budget[0]:
+                raise WireError("result exceeds cell budget")
             self.index_field(90, 2)
-            self.vector(typ, [first], constant=False)
+            self.vector(typ, [first], constant=False, _depth=_depth, _budget=_budget, _scale=child_scale)
             return
+        self._consume_cells(len(values) * _scale, _budget)
 
         if typ == TYPE_SQLNULL:
             if any(v is not None for v in values):
@@ -573,6 +714,65 @@ class BinaryWriter:
                     mask[idx // 8] &= ~(1 << (idx % 8))
             self.field(101)
             self.blob(bytes(mask))
+
+        if isinstance(typ, StructType):
+            expected_names = [name for name, _ in typ.fields]
+            expected_set = set(expected_names)
+            for row in values:
+                if row is None:
+                    continue
+                if not isinstance(row, dict):
+                    raise WireError(f"STRUCT value must be dict or None, got {row!r}")
+                if len(row) != len(typ.fields) or set(row.keys()) != expected_set:
+                    raise WireError(f"STRUCT keys {list(row.keys())!r} != {expected_names!r}")
+            self.index_field(103, len(typ.fields))
+            for name, child_typ in typ.fields:
+                child_vals = [None if row is None else row[name] for row in values]
+                self.vector(child_typ, child_vals, constant=False, _depth=_depth + 1, _budget=_budget)
+            self.end_object()
+            return
+
+        if isinstance(typ, ListType):
+            entries: list[tuple[int, int]] = []
+            child_vals: list[Any] = []
+            for row in values:
+                if row is None:
+                    entries.append((0, 0))
+                else:
+                    if not isinstance(row, list):
+                        raise WireError(f"LIST value must be list or None, got {row!r}")
+                    entries.append((len(child_vals), len(row)))
+                    child_vals.extend(row)
+            self._write_list_layout(entries, typ.child, child_vals, _depth=_depth + 1, _budget=_budget)
+            self.end_object()
+            return
+
+        if isinstance(typ, MapType):
+            entries = []
+            child_structs: list[dict[str, Any]] = []
+            for row in values:
+                if row is None:
+                    entries.append((0, 0))
+                else:
+                    if not isinstance(row, list):
+                        raise WireError(f"MAP value must be list of (key, value) pairs or None, got {row!r}")
+                    entries.append((len(child_structs), len(row)))
+                    for pair in row:
+                        if not isinstance(pair, tuple) or len(pair) != 2:
+                            raise WireError(f"MAP entry must be (key, value) tuple, got {pair!r}")
+                        k, v = pair
+                        if k is None:
+                            raise WireError("MAP key cannot be NULL")
+                        child_structs.append({"key": k, "value": v})
+            self._write_list_layout(
+                entries,
+                StructType((("key", typ.key), ("value", typ.value))),
+                child_structs,
+                _depth=_depth + 1,
+                _budget=_budget,
+            )
+            self.end_object()
+            return
 
         width = type_width(typ)
         if width > 0:
@@ -606,7 +806,7 @@ class BinaryWriter:
                 self.buf.extend(raw)
         self.end_object()
 
-    def chunk(self, chunk: Chunk) -> None:
+    def chunk(self, chunk: Chunk, *, _budget: list[int] | None = None) -> None:
         if chunk.rows < 0 or chunk.rows > MAX_CHUNK_ROWS:
             raise WireError(f"chunk rows {chunk.rows} out of range")
         col_count = len(chunk.types)
@@ -614,6 +814,10 @@ class BinaryWriter:
             raise WireError(f"invalid column count {col_count}")
         if len(chunk.columns) != col_count:
             raise WireError("chunk column count mismatch")
+        if _budget is None:
+            _budget = [MAX_CELLS]
+        if chunk.rows * col_count > _budget[0]:
+            raise WireError("result exceeds cell budget")
         self.index_field(100, chunk.rows)
         self.index_field(101, col_count)
         for typ in chunk.types:
@@ -622,7 +826,7 @@ class BinaryWriter:
         for idx, (typ, col) in enumerate(zip(chunk.types, chunk.columns)):
             if len(col) != chunk.rows:
                 raise WireError(f"chunk column {idx} length {len(col)} != {chunk.rows}")
-            self.vector(typ, col, constant=(idx in chunk.constant_columns))
+            self.vector(typ, col, constant=(idx in chunk.constant_columns), _depth=0, _budget=_budget)
         self.end_object()
 
 
@@ -725,28 +929,84 @@ class BinaryReader:
         lower = self.uleb()
         return QueryId(upper, lower)
 
-    def logical_type(self) -> LogicalType:
+    def _read_type_info_header(self, expected_info_type: int, type_label: str) -> None:
+        if not self.optional(101):
+            raise WireError(f"{type_label} logical type missing LogicalTypeInfo (field 101)")
+        if not self.bool():
+            raise WireError(f"{type_label} logical type has null LogicalTypeInfo")
+        self.field(100)
+        info_type = self.uleb()
+        if info_type != expected_info_type:
+            info_name = TYPE_INFO_NAMES.get(info_type, f"UNKNOWN({info_type})")
+            raise WireError(
+                f"unexpected LogicalTypeInfoType {info_name} ({info_type}) for {type_label}"
+            )
+        type_alias = self.optional_text(101)
+        if type_alias != "":
+            raise WireError(f"unsupported type_alias {type_alias!r} in LogicalTypeInfo")
+        if self.optional(103) and self.bool():
+            raise WireError("unsupported extension_info in LogicalTypeInfo")
+
+    def _read_struct_fields(self, *, _depth: int) -> tuple[tuple[str, LogicalType], ...]:
+        if not self.optional(200):
+            raise WireError("empty STRUCT is unsupported")
+        count = self.uleb()
+        if count == 0:
+            raise WireError("empty STRUCT is unsupported")
+        if count > MAX_MESSAGE_BYTES:
+            raise WireError(f"STRUCT field count {count} exceeds budget")
+        fields: list[tuple[str, LogicalType]] = []
+        for _ in range(count):
+            self.field(0)
+            name = self.text()
+            self.field(1)
+            ftype = self.logical_type(_depth=_depth + 1)
+            self.end_object()
+            fields.append((name, ftype))
+        self.end_object()
+        return tuple(fields)
+
+    def logical_type(self, *, _depth: int = 0) -> LogicalType:
+        if _depth > MAX_NESTING_DEPTH:
+            raise WireError(f"logical type nesting depth {_depth} exceeds max {MAX_NESTING_DEPTH}")
         self.field(100)
         type_id = self.uleb()
         if type_id == TYPE_DECIMAL:
-            if not self.optional(101):
-                raise WireError("DECIMAL logical type missing DecimalTypeInfo (field 101)")
-            if not self.bool():
-                raise WireError("DECIMAL logical type has null DecimalTypeInfo")
-            self.field(100)
-            info_type = self.uleb()
-            if info_type != TYPE_INFO_DECIMAL:
-                info_name = TYPE_INFO_NAMES.get(info_type, f"UNKNOWN({info_type})")
-                raise WireError(
-                    f"unexpected LogicalTypeInfoType {info_name} ({info_type}) for DECIMAL"
-                )
-            if self.peek_field() in (101, 103):
-                raise WireError(f"unsupported DecimalTypeInfo field {self.peek_field()}")
+            self._read_type_info_header(TYPE_INFO_DECIMAL, "DECIMAL")
             width = self.optional_index(200, 0)
             scale = self.optional_index(201, 0)
             self.end_object()
             self.end_object()
             return DecimalType(width=width, scale=scale)
+        if type_id == TYPE_STRUCT:
+            self._read_type_info_header(TYPE_INFO_STRUCT, "STRUCT")
+            fields = self._read_struct_fields(_depth=_depth)
+            self.end_object()
+            return StructType(fields=fields)
+        if type_id == TYPE_LIST:
+            self._read_type_info_header(TYPE_INFO_LIST, "LIST")
+            self.field(200)
+            child = self.logical_type(_depth=_depth + 1)
+            self.end_object()
+            self.end_object()
+            return ListType(child=child)
+        if type_id == TYPE_MAP:
+            self._read_type_info_header(TYPE_INFO_LIST, "MAP")
+            if _depth + 1 > MAX_NESTING_DEPTH:
+                raise WireError(f"logical type nesting depth {_depth + 1} exceeds max {MAX_NESTING_DEPTH}")
+            self.field(200)
+            self.field(100)
+            child_id = self.uleb()
+            if child_id != TYPE_STRUCT:
+                raise WireError(f"MAP child logical type must be STRUCT (100), got {child_id}")
+            self._read_type_info_header(TYPE_INFO_STRUCT, "MAP child STRUCT")
+            fields = self._read_struct_fields(_depth=_depth + 1)
+            self.end_object()
+            if len(fields) != 2 or fields[0][0] != "key" or fields[1][0] != "value":
+                raise WireError(f"MAP child STRUCT must have fields ('key', 'value'), got {fields!r}")
+            self.end_object()
+            self.end_object()
+            return MapType(key=fields[0][1], value=fields[1][1])
 
         if self.optional(101):
             if self.bool():
@@ -787,7 +1047,47 @@ class BinaryReader:
             return self.fixed_u(width)
         return self.fixed_s(width)
 
-    def vector(self, typ: LogicalType, rows: int) -> list[Any]:
+    def _consume_cells(self, count: int, budget: list[int]) -> None:
+        if count < 0 or count > budget[0]:
+            raise WireError("result exceeds cell budget")
+        budget[0] -= count
+
+    def _read_list_entries(
+        self, count: int, list_size: int, is_valid: Callable[[int], bool]
+    ) -> list[tuple[int, int]]:
+        self.field(105)
+        entry_count = self.uleb()
+        if entry_count != count:
+            raise WireError(f"LIST entry count {entry_count} != {count}")
+        entries: list[tuple[int, int]] = []
+        for idx in range(entry_count):
+            offset = self.optional_index(100, 0)
+            length = self.optional_index(101, 0)
+            self.end_object()
+            if is_valid(idx):
+                if offset > list_size or length > list_size - offset:
+                    raise WireError(
+                        f"LIST entry (offset={offset}, length={length}) out of bounds for list_size={list_size}"
+                    )
+                entries.append((offset, length))
+            else:
+                entries.append((0, 0))
+        return entries
+
+    def _vector_with_encoding(
+        self,
+        typ: LogicalType,
+        rows: int,
+        *,
+        _depth: int = 0,
+        _budget: list[int] | None = None,
+        _scale: int = 1,
+    ) -> tuple[list[Any], int]:
+        if _depth > MAX_NESTING_DEPTH:
+            raise WireError(f"vector nesting depth {_depth} exceeds max {MAX_NESTING_DEPTH}")
+        if _budget is None:
+            _budget = [MAX_CELLS]
+        self._consume_cells(rows * _scale, _budget)
         encoding = self.optional_index(90, 0)
         if encoding == 0:
             count = rows
@@ -795,6 +1095,7 @@ class BinaryReader:
             count = 1
         else:
             raise WireError(f"unsupported vector encoding {encoding} for rows={rows}")
+        child_scale = rows * _scale if encoding == 2 else _scale
         self.field(100)
         has_mask = self.bool()
         mask: bytes | None = None
@@ -814,8 +1115,96 @@ class BinaryReader:
             if not has_mask or any(is_valid(i) for i in range(count)):
                 raise WireError("SQLNULL vector cannot contain non-null values")
 
-        width = type_width(typ)
         values: list[Any] = []
+        if isinstance(typ, StructType):
+            self.field(103)
+            child_count = self.uleb()
+            if child_count != len(typ.fields):
+                raise WireError(f"STRUCT child vector count {child_count} != {len(typ.fields)}")
+            child_cols = [
+                self._vector_with_encoding(
+                    child_typ, count, _depth=_depth + 1, _budget=_budget, _scale=child_scale
+                )[0]
+                for _name, child_typ in typ.fields
+            ]
+            self.end_object()
+            for i in range(count):
+                if not is_valid(i):
+                    values.append(None)
+                else:
+                    values.append({name: child_cols[c_idx][i] for c_idx, (name, _) in enumerate(typ.fields)})
+            return ([values[0]] * rows if encoding == 2 else values), encoding
+
+        if isinstance(typ, (ListType, MapType)):
+            self.field(104)
+            list_size = self.uleb()
+            if list_size > MAX_CELLS or list_size * child_scale > _budget[0]:
+                raise WireError("result exceeds cell budget")
+            entries = self._read_list_entries(count, list_size, is_valid)
+            total_slice_elements = 0
+            for i in range(count):
+                if is_valid(i):
+                    total_slice_elements += entries[i][1]
+                    if total_slice_elements * child_scale > _budget[0]:
+                        raise WireError("result exceeds cell budget")
+            if list_size == 0:
+                next_scale = child_scale
+            else:
+                diff = [0] * (list_size + 1)
+                for i in range(count):
+                    if is_valid(i):
+                        off, ln = entries[i]
+                        if ln > 0:
+                            diff[off] += 1
+                            diff[off + ln] -= 1
+                cur = 0
+                max_ref = 0
+                for j in range(list_size):
+                    cur += diff[j]
+                    if cur > max_ref:
+                        max_ref = cur
+                mult = max_ref if max_ref > 1 else 1
+                next_scale = min(MAX_CELLS + 1, child_scale * mult)
+            if list_size > 0 and list_size * next_scale > _budget[0]:
+                raise WireError("result exceeds cell budget")
+            self.field(106)
+            if isinstance(typ, ListType):
+                child_values, _ = self._vector_with_encoding(
+                    typ.child, list_size, _depth=_depth + 1, _budget=_budget, _scale=next_scale
+                )
+                self.end_object()
+                for i in range(count):
+                    if not is_valid(i):
+                        values.append(None)
+                    else:
+                        offset, length = entries[i]
+                        values.append(child_values[offset : offset + length])
+            else:
+                child_structs, _ = self._vector_with_encoding(
+                    StructType((("key", typ.key), ("value", typ.value))),
+                    list_size,
+                    _depth=_depth + 1,
+                    _budget=_budget,
+                    _scale=next_scale,
+                )
+                self.end_object()
+                for i in range(count):
+                    if not is_valid(i):
+                        values.append(None)
+                        continue
+                    offset, length = entries[i]
+                    pairs: list[tuple[Any, Any]] = []
+                    for elem in child_structs[offset : offset + length]:
+                        if elem is None:
+                            raise WireError("MAP entry struct cannot be NULL")
+                        k = elem["key"]
+                        if k is None:
+                            raise WireError("MAP key cannot be NULL")
+                        pairs.append((k, elem["value"]))
+                    values.append(pairs)
+            return ([values[0]] * rows if encoding == 2 else values), encoding
+
+        width = type_width(typ)
         if width > 0:
             self.field(102)
             raw_len = self.uleb()
@@ -856,11 +1245,22 @@ class BinaryReader:
                 else:
                     values.append(raw)
         self.end_object()
-        if encoding == 2:
-            return [values[0]] * rows
+        return ([values[0]] * rows if encoding == 2 else values), encoding
+
+    def vector(
+        self,
+        typ: LogicalType,
+        rows: int,
+        *,
+        _depth: int = 0,
+        _budget: list[int] | None = None,
+    ) -> list[Any]:
+        values, _ = self._vector_with_encoding(typ, rows, _depth=_depth, _budget=_budget)
         return values
 
-    def chunk(self) -> Chunk:
+    def chunk(self, *, _budget: list[int] | None = None) -> Chunk:
+        if _budget is None:
+            _budget = [MAX_CELLS]
         self.field(100)
         rows = self.uleb()
         if rows > MAX_CHUNK_ROWS:
@@ -869,14 +1269,22 @@ class BinaryReader:
         col_count = self.uleb()
         if col_count == 0 or col_count > MAX_COLUMNS:
             raise WireError(f"invalid column count {col_count}")
+        if rows * col_count > _budget[0]:
+            raise WireError("result exceeds cell budget")
         types = [self.logical_type() for _ in range(col_count)]
         self.field(102)
         vec_count = self.uleb()
         if vec_count != col_count:
             raise WireError(f"column vector count mismatch {vec_count} != {col_count}")
-        columns = [self.vector(t, rows) for t in types]
+        columns: list[list[Any]] = []
+        constant_columns: set[int] = set()
+        for idx, t in enumerate(types):
+            col, encoding = self._vector_with_encoding(t, rows, _depth=0, _budget=_budget)
+            columns.append(col)
+            if encoding == 2:
+                constant_columns.add(idx)
         self.end_object()
-        return Chunk(rows=rows, types=types, columns=columns)
+        return Chunk(rows=rows, types=types, columns=columns, constant_columns=constant_columns)
 
 
 def encode_message(message: Message) -> bytes:
@@ -927,12 +1335,13 @@ def encode_message(message: Message) -> bytes:
             if not body.types:
                 raise WireError("inline chunks require column types")
             w.index_field(4, len(body.chunks))
+            budget = [MAX_CELLS]
             for ch in body.chunks:
                 if ch.types != body.types:
                     raise WireError("inline chunk schema mismatch")
                 w.bool(True)
                 w.field(300)
-                w.chunk(ch)
+                w.chunk(ch, _budget=budget)
                 w.end_object()
         w.query_id(5, body.query_uuid)
     elif isinstance(body, Fetch):
@@ -953,10 +1362,11 @@ def encode_message(message: Message) -> bytes:
         if body.batch_index is not None:
             w.index_field(3, body.batch_index)
         w.end_object()
+        budget = [MAX_CELLS]
         for ch in body.chunks:
             if body.types and ch.types != body.types:
                 raise WireError("FETCH chunk schema mismatch")
-            w.chunk(ch)
+            w.chunk(ch, _budget=budget)
         if len(w.buf) > MAX_MESSAGE_BYTES:
             raise WireError("message exceeds byte budget")
         return bytes(w.buf)
@@ -1013,8 +1423,9 @@ def decode_message(data: bytes) -> Message:
             raise WireError(f"too many chunks in batch: {chunk_count}")
         chunks: list[Chunk] = []
         types: list[LogicalType] = []
+        budget = [MAX_CELLS]
         for _ in range(chunk_count):
-            chunk = r.chunk()
+            chunk = r.chunk(_budget=budget)
             if not types:
                 types = chunk.types
             elif types != chunk.types:
@@ -1085,14 +1496,15 @@ def decode_message(data: bytes) -> Message:
             count = r.uleb()
             if count > MAX_CHUNKS:
                 raise WireError("too many inline chunks")
+            budget = [MAX_CELLS]
             for _ in range(count):
                 present = r.bool()
-                if not present:
-                    raise WireError("missing DataChunk payload")
+                if not present or not types:
+                    raise WireError("missing DataChunk payload or schema")
                 r.field(300)
-                chunk = r.chunk()
+                chunk = r.chunk(_budget=budget)
                 r.end_object()
-                if types and chunk.types != types:
+                if chunk.types != types:
                     raise WireError("inline chunk schema mismatch")
                 chunks.append(chunk)
         qid = r.query_id(5)

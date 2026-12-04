@@ -299,6 +299,8 @@ class _DebugParser:
             return self.parse_struct()
         if kind == "[":
             return self.parse_list()
+        if kind == "(":
+            return self.parse_tuple()
         if kind == "STR":
             self.pos += 1
             return val
@@ -373,6 +375,22 @@ class _DebugParser:
                 self.pos += 1
         return out
 
+    def parse_tuple(self) -> tuple[Any, ...]:
+        self.expect("(")
+        out: list[Any] = []
+        while True:
+            p = self.peek()
+            if p is None:
+                raise ValueError("unterminated tuple")
+            if p[0] == ")":
+                self.pos += 1
+                return tuple(out)
+            out.append(self.parse_value())
+            p = self.peek()
+            if p is not None and p[0] == ",":
+                self.pos += 1
+        return tuple(out)
+
 
 def parse_moonbit_query_result(text: str) -> dict[str, Any]:
     tokens = _tokenize_debug(text)
@@ -405,15 +423,50 @@ def _unwrap_kw_or_pos(args: list[Any], names: tuple[str, ...]) -> list[Any]:
     return args
 
 
+_MOONBIT_SCALAR_TYPE_NAMES = {
+    qw.TYPE_BOOLEAN: "Boolean",
+    qw.TYPE_TINYINT: "TinyInt",
+    qw.TYPE_SMALLINT: "SmallInt",
+    qw.TYPE_INTEGER: "Integer",
+    qw.TYPE_BIGINT: "BigInt",
+    qw.TYPE_UTINYINT: "UTinyInt",
+    qw.TYPE_USMALLINT: "USmallInt",
+    qw.TYPE_UINTEGER: "UInteger",
+    qw.TYPE_UBIGINT: "UBigInt",
+    qw.TYPE_FLOAT: "Float",
+    qw.TYPE_DOUBLE: "Double",
+    qw.TYPE_VARCHAR: "Varchar",
+    qw.TYPE_BLOB: "Blob",
+    qw.TYPE_DATE: "Date",
+    qw.TYPE_TIME: "Time",
+    qw.TYPE_TIMESTAMP: "Timestamp",
+    qw.TYPE_INTERVAL: "Interval",
+}
+
+_MOONBIT_SIGNED_TYPES = {
+    qw.TYPE_TINYINT,
+    qw.TYPE_SMALLINT,
+    qw.TYPE_INTEGER,
+    qw.TYPE_BIGINT,
+    qw.TYPE_DATE,
+    qw.TYPE_TIME,
+    qw.TYPE_TIMESTAMP,
+}
+
+_MOONBIT_UNSIGNED_TYPES = {
+    qw.TYPE_UTINYINT,
+    qw.TYPE_USMALLINT,
+    qw.TYPE_UINTEGER,
+    qw.TYPE_UBIGINT,
+}
+
+
 def _match_moonbit_type(typ_node: Any, expected_wire: qw.LogicalType) -> None:
-    if expected_wire == qw.TYPE_INTEGER:
-        assert typ_node == "Integer", f"unexpected type {typ_node!r}, expected Integer"
-    elif expected_wire == qw.TYPE_VARCHAR:
-        assert typ_node == "Varchar", f"unexpected type {typ_node!r}, expected Varchar"
-    elif expected_wire == qw.TYPE_INTERVAL:
-        assert typ_node == "Interval", f"unexpected type {typ_node!r}, expected Interval"
-    elif expected_wire == qw.TYPE_SQLNULL:
+    if expected_wire == qw.TYPE_SQLNULL:
         assert typ_node in ("SqlNull", "Null"), f"unexpected type {typ_node!r}, expected SqlNull/Null"
+    elif isinstance(expected_wire, int) and expected_wire in _MOONBIT_SCALAR_TYPE_NAMES:
+        expected_name = _MOONBIT_SCALAR_TYPE_NAMES[expected_wire]
+        assert typ_node == expected_name, f"unexpected type {typ_node!r}, expected {expected_name}"
     elif isinstance(expected_wire, qw.DecimalType):
         assert isinstance(typ_node, tuple) and typ_node[0] == "ctor" and typ_node[1] == "Decimal", (
             f"unexpected type {typ_node!r}, expected Decimal({expected_wire.width}, {expected_wire.scale})"
@@ -422,6 +475,40 @@ def _match_moonbit_type(typ_node: Any, expected_wire: qw.LogicalType) -> None:
         assert args == [expected_wire.width, expected_wire.scale], (
             f"Decimal type mismatch: {args!r} != [{expected_wire.width}, {expected_wire.scale}]"
         )
+    elif isinstance(expected_wire, qw.ListType):
+        assert (
+            isinstance(typ_node, tuple)
+            and typ_node[0] == "ctor"
+            and typ_node[1] == "List"
+            and len(typ_node[2]) == 1
+        ), f"unexpected type {typ_node!r}, expected List(...)"
+        _match_moonbit_type(typ_node[2][0], expected_wire.child)
+    elif isinstance(expected_wire, qw.StructType):
+        assert (
+            isinstance(typ_node, tuple)
+            and typ_node[0] == "ctor"
+            and typ_node[1] == "Struct"
+            and len(typ_node[2]) == 1
+            and isinstance(typ_node[2][0], list)
+        ), f"unexpected type {typ_node!r}, expected Struct([...])"
+        fields_node = typ_node[2][0]
+        assert len(fields_node) == len(expected_wire.fields), (
+            f"Struct field count mismatch: {fields_node!r} != {expected_wire.fields!r}"
+        )
+        for got_pair, (exp_name, exp_ftype) in zip(fields_node, expected_wire.fields):
+            assert isinstance(got_pair, tuple) and len(got_pair) == 2 and got_pair[0] == exp_name, (
+                f"Struct field mismatch: {got_pair!r} != ({exp_name!r}, ...)"
+            )
+            _match_moonbit_type(got_pair[1], exp_ftype)
+    elif isinstance(expected_wire, qw.MapType):
+        assert (
+            isinstance(typ_node, tuple)
+            and typ_node[0] == "ctor"
+            and typ_node[1] == "Map"
+            and len(typ_node[2]) == 2
+        ), f"unexpected type {typ_node!r}, expected Map(K, V)"
+        _match_moonbit_type(typ_node[2][0], expected_wire.key)
+        _match_moonbit_type(typ_node[2][1], expected_wire.value)
     else:
         raise AssertionError(f"unsupported expected type {expected_wire!r}")
 
@@ -431,10 +518,19 @@ def _extract_moonbit_value(item: Any, wire_typ: qw.LogicalType) -> Any:
         return None
     if wire_typ == qw.TYPE_SQLNULL:
         raise AssertionError(f"SQLNULL column must contain only Null, got {item!r}")
-    if wire_typ == qw.TYPE_INTEGER:
+    if wire_typ == qw.TYPE_BOOLEAN:
+        if isinstance(item, tuple) and item[0] == "ctor" and item[1] == "Boolean" and len(item[2]) == 1:
+            assert isinstance(item[2][0], bool), f"expected Boolean(bool), got {item!r}"
+            return item[2][0]
+        raise AssertionError(f"expected Boolean(bool), got {item!r}")
+    if isinstance(wire_typ, int) and wire_typ in _MOONBIT_SIGNED_TYPES:
         if isinstance(item, tuple) and item[0] == "ctor" and item[1] == "Signed" and len(item[2]) == 1:
             return int(item[2][0])
         raise AssertionError(f"expected Signed(int), got {item!r}")
+    if isinstance(wire_typ, int) and wire_typ in _MOONBIT_UNSIGNED_TYPES:
+        if isinstance(item, tuple) and item[0] == "ctor" and item[1] == "Unsigned" and len(item[2]) == 1:
+            return int(item[2][0])
+        raise AssertionError(f"expected Unsigned(int), got {item!r}")
     if wire_typ == qw.TYPE_VARCHAR:
         if isinstance(item, tuple) and item[0] == "ctor" and item[1] == "Text" and len(item[2]) == 1:
             return str(item[2][0])
@@ -476,6 +572,50 @@ def _extract_moonbit_value(item: Any, wire_typ: qw.LogicalType) -> Any:
             elif ctor == "Int128" and len(args) == 2 and all(isinstance(v, int) for v in args):
                 return (int(args[0]) << 64) | int(args[1])
         raise AssertionError(f"unexpected Decimal value debug repr {item!r}")
+    if isinstance(wire_typ, qw.ListType):
+        if (
+            isinstance(item, tuple)
+            and item[0] == "ctor"
+            and item[1] == "List"
+            and len(item[2]) == 1
+            and isinstance(item[2][0], list)
+        ):
+            return [_extract_moonbit_value(el, wire_typ.child) for el in item[2][0]]
+        raise AssertionError(f"expected List([...]), got {item!r}")
+    if isinstance(wire_typ, qw.StructType):
+        if (
+            isinstance(item, tuple)
+            and item[0] == "ctor"
+            and item[1] == "Struct"
+            and len(item[2]) == 1
+            and isinstance(item[2][0], list)
+        ):
+            vals = item[2][0]
+            assert len(vals) == len(wire_typ.fields), (
+                f"Struct value field count mismatch: {vals!r} != {wire_typ.fields!r}"
+            )
+            return {
+                name: _extract_moonbit_value(val_node, ftype)
+                for (name, ftype), val_node in zip(wire_typ.fields, vals)
+            }
+        raise AssertionError(f"expected Struct([...]), got {item!r}")
+    if isinstance(wire_typ, qw.MapType):
+        if (
+            isinstance(item, tuple)
+            and item[0] == "ctor"
+            and item[1] == "Map"
+            and len(item[2]) == 1
+            and isinstance(item[2][0], list)
+        ):
+            entries: list[tuple[Any, Any]] = []
+            for pair in item[2][0]:
+                assert isinstance(pair, tuple) and len(pair) == 2, f"expected Map (k, v) tuple, got {pair!r}"
+                k = _extract_moonbit_value(pair[0], wire_typ.key)
+                assert k is not None, f"MAP key cannot be Null in {item!r}"
+                v = _extract_moonbit_value(pair[1], wire_typ.value)
+                entries.append((k, v))
+            return entries
+        raise AssertionError(f"expected Map([(k, v), ...]), got {item!r}")
     raise AssertionError(f"unsupported wire type {wire_typ!r}")
 
 
@@ -1436,6 +1576,278 @@ SCALAR_CASES: tuple[ScalarCase, ...] = (
     ),
 )
 
+NESTED_CASES: tuple[ScalarCase, ...] = (
+    ScalarCase(
+        id="list_int_nulls",
+        group="nested",
+        sql="SELECT xs FROM (VALUES ([1, NULL, 3]), (NULL::INTEGER[]), ([]::INTEGER[])) AS t(xs)",
+        names=["xs"],
+        wire_types=[qw.ListType(qw.TYPE_INTEGER)],
+        duckdb_typeofs=["INTEGER[]"],
+        expected_columns=[[[1, None, 3], None, []]],
+        expected_duckdb_exprs=[["[1, NULL, 3]", "NULL::INTEGER[]", "[]::INTEGER[]"]],
+        expected_duckdb_texts=[["[1, NULL, 3]", "NULL", "[]"]],
+        rows=3,
+    ),
+    ScalarCase(
+        id="list_nested_2d",
+        group="nested",
+        sql="SELECT xs FROM (VALUES ([[1, 2], NULL, []]), (NULL::INTEGER[][]), ([]::INTEGER[][])) AS t(xs)",
+        names=["xs"],
+        wire_types=[qw.ListType(qw.ListType(qw.TYPE_INTEGER))],
+        duckdb_typeofs=["INTEGER[][]"],
+        expected_columns=[[[[1, 2], None, []], None, []]],
+        expected_duckdb_exprs=[["[[1, 2], NULL, []]", "NULL::INTEGER[][]", "[]::INTEGER[][]"]],
+        expected_duckdb_texts=[["[[1, 2], NULL, []]", "NULL", "[]"]],
+        rows=3,
+    ),
+    ScalarCase(
+        id="list_struct",
+        group="nested",
+        sql=(
+            "SELECT xs FROM (VALUES "
+            "([{'a': 1, 'b': 'x'}, NULL, {'a': NULL, 'b': 'z'}]), "
+            "(NULL::STRUCT(a INTEGER, b VARCHAR)[]), "
+            "([]::STRUCT(a INTEGER, b VARCHAR)[])) AS t(xs)"
+        ),
+        names=["xs"],
+        wire_types=[qw.ListType(qw.StructType((("a", qw.TYPE_INTEGER), ("b", qw.TYPE_VARCHAR))))],
+        duckdb_typeofs=["STRUCT(a INTEGER, b VARCHAR)[]"],
+        expected_columns=[[[{"a": 1, "b": "x"}, None, {"a": None, "b": "z"}], None, []]],
+        expected_duckdb_exprs=[
+            [
+                "[{'a': 1, 'b': 'x'}, NULL, {'a': NULL, 'b': 'z'}]",
+                "NULL::STRUCT(a INTEGER, b VARCHAR)[]",
+                "[]::STRUCT(a INTEGER, b VARCHAR)[]",
+            ]
+        ],
+        expected_duckdb_texts=[["[{'a': 1, 'b': x}, NULL, {'a': NULL, 'b': z}]", "NULL", "[]"]],
+        rows=3,
+    ),
+    ScalarCase(
+        id="struct_list_map",
+        group="nested",
+        sql=(
+            "SELECT s FROM (VALUES "
+            "({'xs': [1, NULL, 3], 'm': MAP(['k1', 'k2'], [10, NULL])}), "
+            "({'xs': NULL::INTEGER[], 'm': MAP([]::VARCHAR[], []::INTEGER[])}), "
+            "(NULL::STRUCT(xs INTEGER[], m MAP(VARCHAR, INTEGER)))) AS t(s)"
+        ),
+        names=["s"],
+        wire_types=[
+            qw.StructType(
+                (
+                    ("xs", qw.ListType(qw.TYPE_INTEGER)),
+                    ("m", qw.MapType(qw.TYPE_VARCHAR, qw.TYPE_INTEGER)),
+                )
+            )
+        ],
+        duckdb_typeofs=["STRUCT(xs INTEGER[], m MAP(VARCHAR, INTEGER))"],
+        expected_columns=[
+            [
+                {"xs": [1, None, 3], "m": [("k1", 10), ("k2", None)]},
+                {"xs": None, "m": []},
+                None,
+            ]
+        ],
+        expected_duckdb_exprs=[
+            [
+                "{'xs': [1, NULL, 3], 'm': MAP(['k1', 'k2'], [10, NULL])}",
+                "{'xs': NULL::INTEGER[], 'm': MAP([]::VARCHAR[], []::INTEGER[])}",
+                "NULL::STRUCT(xs INTEGER[], m MAP(VARCHAR, INTEGER))",
+            ]
+        ],
+        expected_duckdb_texts=[
+            [
+                "{'xs': [1, NULL, 3], 'm': {k1=10, k2=NULL}}",
+                "{'xs': NULL, 'm': {}}",
+                "NULL",
+            ]
+        ],
+        rows=3,
+    ),
+    ScalarCase(
+        id="map_varchar_list_int",
+        group="nested",
+        sql=(
+            "SELECT m FROM (VALUES "
+            "(MAP(['a', 'b'], [[1, NULL], []])), "
+            "(MAP([]::VARCHAR[], []::INTEGER[][])), "
+            "(NULL::MAP(VARCHAR, INTEGER[]))) AS t(m)"
+        ),
+        names=["m"],
+        wire_types=[qw.MapType(qw.TYPE_VARCHAR, qw.ListType(qw.TYPE_INTEGER))],
+        duckdb_typeofs=["MAP(VARCHAR, INTEGER[])"],
+        expected_columns=[[ [("a", [1, None]), ("b", [])], [], None ]],
+        expected_duckdb_exprs=[
+            [
+                "MAP(['a', 'b'], [[1, NULL], []])",
+                "MAP([]::VARCHAR[], []::INTEGER[][])",
+                "NULL::MAP(VARCHAR, INTEGER[])",
+            ]
+        ],
+        expected_duckdb_texts=[["{a=[1, NULL], b=[]}", "{}", "NULL"]],
+        rows=3,
+    ),
+    ScalarCase(
+        id="list_of_maps",
+        group="nested",
+        sql=(
+            "SELECT xs FROM (VALUES "
+            "([MAP(['a'], [1]), NULL, MAP([]::VARCHAR[], []::INTEGER[])]), "
+            "(NULL::MAP(VARCHAR, INTEGER)[]), "
+            "([]::MAP(VARCHAR, INTEGER)[])) AS t(xs)"
+        ),
+        names=["xs"],
+        wire_types=[qw.ListType(qw.MapType(qw.TYPE_VARCHAR, qw.TYPE_INTEGER))],
+        duckdb_typeofs=["MAP(VARCHAR, INTEGER)[]"],
+        expected_columns=[[ [[("a", 1)], None, []], None, [] ]],
+        expected_duckdb_exprs=[
+            [
+                "[MAP(['a'], [1]), NULL, MAP([]::VARCHAR[], []::INTEGER[])]",
+                "NULL::MAP(VARCHAR, INTEGER)[]",
+                "[]::MAP(VARCHAR, INTEGER)[]",
+            ]
+        ],
+        expected_duckdb_texts=[["[{a=1}, NULL, {}]", "NULL", "[]"]],
+        rows=3,
+    ),
+    ScalarCase(
+        id="list_dec38_18",
+        group="nested",
+        sql=(
+            "SELECT ds FROM (VALUES "
+            "([CAST('-12.34' AS DECIMAL(38,18)), NULL, CAST('0' AS DECIMAL(38,18))]), "
+            "(NULL::DECIMAL(38,18)[]), "
+            "([]::DECIMAL(38,18)[])) AS t(ds)"
+        ),
+        names=["ds"],
+        wire_types=[qw.ListType(qw.DecimalType(38, 18))],
+        duckdb_typeofs=["DECIMAL(38,18)[]"],
+        expected_columns=[[[-12340000000000000000, None, 0], None, []]],
+        expected_duckdb_exprs=[
+            [
+                "[CAST('-12.34' AS DECIMAL(38,18)), NULL, CAST('0' AS DECIMAL(38,18))]",
+                "NULL::DECIMAL(38,18)[]",
+                "[]::DECIMAL(38,18)[]",
+            ]
+        ],
+        expected_duckdb_texts=[["[-12.340000000000000000, NULL, 0.000000000000000000]", "NULL", "[]"]],
+        rows=3,
+    ),
+    ScalarCase(
+        id="list_interval",
+        group="nested",
+        sql=(
+            "SELECT ivs FROM (VALUES "
+            "([INTERVAL '1 year 2 months 3 days 4 hours 5 minutes 6.000007 seconds', NULL, INTERVAL '-2 months -5 days -123456 microseconds']), "
+            "(NULL::INTERVAL[]), "
+            "([]::INTERVAL[])) AS t(ivs)"
+        ),
+        names=["ivs"],
+        wire_types=[qw.ListType(qw.TYPE_INTERVAL)],
+        duckdb_typeofs=["INTERVAL[]"],
+        expected_columns=[[[qw.IntervalValue(14, 3, 14706000007), None, qw.IntervalValue(-2, -5, -123456)], None, []]],
+        expected_duckdb_exprs=[
+            [
+                "[INTERVAL '1 year 2 months 3 days 4 hours 5 minutes 6.000007 seconds', NULL, INTERVAL '-2 months -5 days -123456 microseconds']",
+                "NULL::INTERVAL[]",
+                "[]::INTERVAL[]",
+            ]
+        ],
+        expected_duckdb_texts=[
+            ["['1 year 2 months 3 days 04:05:06.000007', NULL, '-2 months -5 days -00:00:00.123456']", "NULL", "[]"]
+        ],
+        rows=3,
+    ),
+    ScalarCase(
+        id="list_sqlnull",
+        group="nested",
+        sql="SELECT xs FROM (VALUES ([NULL, NULL]), (NULL), ([])) AS t(xs)",
+        names=["xs"],
+        wire_types=[qw.ListType(qw.TYPE_SQLNULL)],
+        duckdb_typeofs=['"NULL"[]'],
+        expected_columns=[[[None, None], None, []]],
+        expected_duckdb_exprs=[["[NULL, NULL]", "NULL", "[]"]],
+        expected_duckdb_texts=[["[NULL, NULL]", "NULL", "[]"]],
+        rows=3,
+    ),
+    ScalarCase(
+        id="struct_scalars_nested",
+        group="nested",
+        sql="SELECT {'d': CAST('12.34' AS DECIMAL(38,18)), 'iv': INTERVAL '1 day', 'n': NULL, 'ok': true} AS st",
+        names=["st"],
+        wire_types=[
+            qw.StructType(
+                (
+                    ("d", qw.DecimalType(38, 18)),
+                    ("iv", qw.TYPE_INTERVAL),
+                    ("n", qw.TYPE_SQLNULL),
+                    ("ok", qw.TYPE_BOOLEAN),
+                )
+            )
+        ],
+        duckdb_typeofs=['STRUCT(d DECIMAL(38,18), iv INTERVAL, n "NULL", ok BOOLEAN)'],
+        expected_columns=[[{"d": 12340000000000000000, "iv": qw.IntervalValue(0, 1, 0), "n": None, "ok": True}]],
+        expected_duckdb_exprs=[["{'d': CAST('12.34' AS DECIMAL(38,18)), 'iv': INTERVAL '1 day', 'n': NULL, 'ok': true}"]],
+        expected_duckdb_texts=[["{'d': 12.340000000000000000, 'iv': 1 day, 'n': NULL, 'ok': true}"]],
+        rows=1,
+    ),
+    ScalarCase(
+        id="map_dec_iv",
+        group="nested",
+        sql="SELECT MAP(['d1', 'd2'], [CAST('12.34' AS DECIMAL(38,18)), NULL]) AS md, MAP(['iv1'], [INTERVAL '1 day']) AS miv",
+        names=["md", "miv"],
+        wire_types=[
+            qw.MapType(qw.TYPE_VARCHAR, qw.DecimalType(38, 18)),
+            qw.MapType(qw.TYPE_VARCHAR, qw.TYPE_INTERVAL),
+        ],
+        duckdb_typeofs=["MAP(VARCHAR, DECIMAL(38,18))", "MAP(VARCHAR, INTERVAL)"],
+        expected_columns=[
+            [[("d1", 12340000000000000000), ("d2", None)]],
+            [[("iv1", qw.IntervalValue(0, 1, 0))]],
+        ],
+        expected_duckdb_exprs=[
+            ["MAP(['d1', 'd2'], [CAST('12.34' AS DECIMAL(38,18)), NULL])"],
+            ["MAP(['iv1'], [INTERVAL '1 day'])"],
+        ],
+        expected_duckdb_texts=[["{d1=12.340000000000000000, d2=NULL}"], ["{iv1=1 day}"]],
+        rows=1,
+    ),
+    ScalarCase(
+        id="nested_empty_list_struct",
+        group="nested",
+        sql="SELECT [{'a': 1, 'b': 'x'}] AS xs WHERE false",
+        names=["xs"],
+        wire_types=[qw.ListType(qw.StructType((("a", qw.TYPE_INTEGER), ("b", qw.TYPE_VARCHAR))))],
+        duckdb_typeofs=["STRUCT(a INTEGER, b VARCHAR)[]"],
+        expected_columns=[[]],
+        expected_duckdb_exprs=[[]],
+        expected_duckdb_texts=[[]],
+        rows=0,
+    ),
+    ScalarCase(
+        id="nested_empty_struct_map",
+        group="nested",
+        sql="SELECT {'xs': [1], 'm': MAP(['k'], [1])} AS st, MAP(['k'], [[1]]) AS m WHERE false",
+        names=["st", "m"],
+        wire_types=[
+            qw.StructType(
+                (
+                    ("xs", qw.ListType(qw.TYPE_INTEGER)),
+                    ("m", qw.MapType(qw.TYPE_VARCHAR, qw.TYPE_INTEGER)),
+                )
+            ),
+            qw.MapType(qw.TYPE_VARCHAR, qw.ListType(qw.TYPE_INTEGER)),
+        ],
+        duckdb_typeofs=["STRUCT(xs INTEGER[], m MAP(VARCHAR, INTEGER))", "MAP(VARCHAR, INTEGER[])"],
+        expected_columns=[[], []],
+        expected_duckdb_exprs=[[], []],
+        expected_duckdb_texts=[[], []],
+        rows=0,
+    ),
+)
+
 
 def _scalar_cases_for(group: str) -> list[ScalarCase]:
     return [c for c in SCALAR_CASES if c.group == group]
@@ -1746,6 +2158,110 @@ def _wire_server_cases() -> dict[str, tuple[ScalarCase, bool, bool]]:
     return cases
 
 
+def _wire_nested_server_cases() -> dict[str, tuple[ScalarCase, bool, bool]]:
+    """Map synthetic nested wire-server keys -> (ScalarCase, use_fetch, use_constant)."""
+    cases: dict[str, tuple[ScalarCase, bool, bool]] = {}
+    for c in NESTED_CASES:
+        cases[f"wire:{c.id}:inline"] = (c, False, False)
+    for cid in (
+        "list_int_nulls",
+        "list_struct",
+        "struct_list_map",
+        "map_varchar_list_int",
+        "list_dec38_18",
+        "list_interval",
+        "list_sqlnull",
+    ):
+        c = next(x for x in NESTED_CASES if x.id == cid)
+        cases[f"wire:{cid}:fetch"] = (c, True, False)
+    for cid in ("nested_empty_list_struct", "nested_empty_struct_map"):
+        c = next(x for x in NESTED_CASES if x.id == cid)
+        cases[f"wire:{cid}:chunk0"] = (c, False, False)
+    const_specs = (
+        (
+            "const_list_int",
+            ["xs"],
+            [qw.ListType(qw.TYPE_INTEGER)],
+            ["INTEGER[]"],
+            [1, None, 3],
+            "[1, NULL, 3]",
+            "[1, NULL, 3]",
+        ),
+        (
+            "const_list_null",
+            ["xs"],
+            [qw.ListType(qw.TYPE_INTEGER)],
+            ["INTEGER[]"],
+            None,
+            "NULL::INTEGER[]",
+            "NULL",
+        ),
+        (
+            "const_list_empty",
+            ["xs"],
+            [qw.ListType(qw.TYPE_INTEGER)],
+            ["INTEGER[]"],
+            [],
+            "[]::INTEGER[]",
+            "[]",
+        ),
+        (
+            "const_struct",
+            ["st"],
+            [qw.StructType((("a", qw.TYPE_INTEGER), ("b", qw.TYPE_VARCHAR)))],
+            ["STRUCT(a INTEGER, b VARCHAR)"],
+            {"a": 1, "b": "x"},
+            "{'a': 1, 'b': 'x'}",
+            "{'a': 1, 'b': x}",
+        ),
+        (
+            "const_struct_null",
+            ["st"],
+            [qw.StructType((("a", qw.TYPE_INTEGER), ("b", qw.TYPE_VARCHAR)))],
+            ["STRUCT(a INTEGER, b VARCHAR)"],
+            None,
+            "NULL::STRUCT(a INTEGER, b VARCHAR)",
+            "NULL",
+        ),
+        (
+            "const_map",
+            ["m"],
+            [qw.MapType(qw.TYPE_VARCHAR, qw.TYPE_INTEGER)],
+            ["MAP(VARCHAR, INTEGER)"],
+            [("k", 1)],
+            "MAP(['k'], [1])",
+            "{k=1}",
+        ),
+        (
+            "const_map_null",
+            ["m"],
+            [qw.MapType(qw.TYPE_VARCHAR, qw.TYPE_INTEGER)],
+            ["MAP(VARCHAR, INTEGER)"],
+            None,
+            "NULL::MAP(VARCHAR, INTEGER)",
+            "NULL",
+        ),
+    )
+    for cid, names, wtypes, typeofs, val, dexpr, dtext in const_specs:
+        cases[f"wire:{cid}"] = (
+            ScalarCase(
+                id=cid,
+                group="nested",
+                sql=f"wire:{cid}",
+                names=names,
+                wire_types=wtypes,
+                duckdb_typeofs=typeofs,
+                expected_columns=[[val] * 2048],
+                expected_duckdb_exprs=[[dexpr]],
+                expected_duckdb_texts=[[dtext]],
+                rows=2048,
+            ),
+            False,
+            True,
+        )
+    return cases
+
+
 def _build_wire_server_response(
     key: str,
     qid: qw.QueryId,
@@ -1782,13 +2298,24 @@ def _build_wire_server_response(
     return qw.Prepared(types=case.wire_types, names=case.names, more=False, chunks=[chunk], query_uuid=qid), []
 
 
-def _run_moonbit_query(moonbit_cli: str, port: int, sql: str, env: dict[str, str]) -> dict[str, Any]:
+def _run_moonbit_query(
+    moonbit_cli: str,
+    port: int,
+    sql: str,
+    env: dict[str, str],
+    *,
+    inline_rows: int | None = None,
+) -> dict[str, Any]:
+    cmd = [moonbit_cli, "query"]
+    if inline_rows is not None:
+        cmd.extend(["--inline-rows", str(inline_rows)])
+    cmd.extend([f"http://127.0.0.1:{port}", sql])
     proc = subprocess.run(
-        [moonbit_cli, "query", f"http://127.0.0.1:{port}", sql],
+        cmd,
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=60,
         env=env,
         check=False,
     )
@@ -1850,18 +2377,23 @@ def scenario_duckdb_to_moonbit_scalars(
         return {"cases": checked, "wire_exchanges": len(records)}
 
 
-def scenario_wire_to_scalars(
+def _run_wire_typed_suite(
     peer_cm: Any,
     out_dir: Path,
     subdir: str,
+    *,
+    cases: tuple[ScalarCase, ...],
+    const_probes: tuple[tuple[str, str, qw.LogicalType, Any], ...],
+    check_constant_encoding: bool = False,
+    fetch_case: ScalarCase | None = None,
 ) -> dict[str, Any]:
     checked: list[str] = []
     with peer_cm as (peer_port, _):
         with recorder(peer_port, out_dir / subdir) as (port, records):
-            client = qw.QuackWireClient("127.0.0.1", port, timeout=15.0)
+            client = qw.QuackWireClient("127.0.0.1", port, timeout=30.0)
             conn = client.connect(TOKEN)
             assert isinstance(conn.response.body, qw.Connected), conn.response.body
-            for case in SCALAR_CASES:
+            for case in cases:
                 inline_cols = _flatten_prepared_and_fetched(client, case, inline_rows=None)
                 assert inline_cols == case.expected_columns, (
                     f"{case.id} (inline) {inline_cols!r} != {case.expected_columns!r}"
@@ -1872,33 +2404,236 @@ def scenario_wire_to_scalars(
                 )
                 checked.append(case.id)
 
-            # Constant-vector probes (2048 rows) for DECIMAL(4,2), INTERVAL, SQLNULL
-            for probe_id, probe_sql, exp_type, exp_val in (
-                ("const_decimal_4_2", "SELECT CAST('12.34' AS DECIMAL(4,2)) AS d FROM range(2048)", qw.DecimalType(4, 2), 1234),
-                ("const_interval", "SELECT INTERVAL '1 day' AS iv FROM range(2048)", qw.TYPE_INTERVAL, qw.IntervalValue(0, 1, 0)),
-                ("const_sqlnull", "SELECT NULL AS nothing FROM range(2048)", qw.TYPE_SQLNULL, None),
-            ):
+            for probe_id, probe_sql, exp_type, exp_val in const_probes:
                 p = client.prepare(probe_sql)
                 assert isinstance(p.response.body, qw.Prepared), f"{probe_id} failed: {p.response.body!r}"
                 assert p.response.body.types == [exp_type], p.response.body.types
+                if check_constant_encoding and p.response.body.chunks:
+                    assert 0 in p.response.body.chunks[0].constant_columns, (
+                        f"{probe_id} expected DuckDB CONSTANT_VECTOR encoding=2"
+                    )
                 vals = [v for ch in p.response.body.chunks for v in ch.columns[0]]
                 assert vals == [exp_val] * 2048, f"{probe_id} length={len(vals)}"
                 checked.append(probe_id)
 
+            extra: dict[str, Any] = {}
+            if fetch_case is not None:
+                multi_cols = _flatten_prepared_and_fetched(client, fetch_case, inline_rows=0)
+                assert multi_cols == fetch_case.expected_columns, f"{fetch_case.id} mismatch"
+                checked.append(fetch_case.id)
+                extra["fetch_rows"] = fetch_case.rows
+
             assert isinstance(client.disconnect().response.body, qw.Success)
         _check_wire_trace(records)
-        return {"cases": checked, "wire_exchanges": len(records)}
+        if fetch_case is not None:
+            extra.update(verify_multibatch_fetch_trace(records, require_ordered_indices=True))
+        return {"cases": checked, **extra, "wire_exchanges": len(records)}
 
 
-def scenario_from_wire_duckdb(duckdb_cli: str, out_dir: Path) -> dict[str, Any]:
-    cases_map = _wire_server_cases()
+def scenario_wire_to_scalars(
+    peer_cm: Any,
+    out_dir: Path,
+    subdir: str,
+) -> dict[str, Any]:
+    return _run_wire_typed_suite(
+        peer_cm,
+        out_dir,
+        subdir,
+        cases=SCALAR_CASES,
+        const_probes=(
+            ("const_decimal_4_2", "SELECT CAST('12.34' AS DECIMAL(4,2)) AS d FROM range(2048)", qw.DecimalType(4, 2), 1234),
+            ("const_interval", "SELECT INTERVAL '1 day' AS iv FROM range(2048)", qw.TYPE_INTERVAL, qw.IntervalValue(0, 1, 0)),
+            ("const_sqlnull", "SELECT NULL AS nothing FROM range(2048)", qw.TYPE_SQLNULL, None),
+        ),
+    )
+
+
+def _nested_fetch_sql(rows: int) -> str:
+    return (
+        "SELECT CAST(i AS INTEGER) AS id, "
+        "[CAST(i AS INTEGER), NULL] AS xs, "
+        "{'n': CAST(i AS INTEGER), 's': CAST(i AS VARCHAR)} AS st, "
+        "MAP(['k'], [CAST(i AS INTEGER)]) AS m "
+        f"FROM range({rows}) AS t(i) ORDER BY id"
+    )
+
+
+_NESTED_FETCH_NAMES = ["id", "xs", "st", "m"]
+_NESTED_FETCH_TYPES: list[qw.LogicalType] = [
+    qw.TYPE_INTEGER,
+    qw.ListType(qw.TYPE_INTEGER),
+    qw.StructType((("n", qw.TYPE_INTEGER), ("s", qw.TYPE_VARCHAR))),
+    qw.MapType(qw.TYPE_VARCHAR, qw.TYPE_INTEGER),
+]
+_NESTED_FETCH_TYPEOFS = [
+    "INTEGER",
+    "INTEGER[]",
+    "STRUCT(n INTEGER, s VARCHAR)",
+    "MAP(VARCHAR, INTEGER)",
+]
+
+
+def _expected_nested_fetch_columns(rows: int) -> list[list[Any]]:
+    return [
+        list(range(rows)),
+        [[i, None] for i in range(rows)],
+        [{"n": i, "s": str(i)} for i in range(rows)],
+        [[("k", i)] for i in range(rows)],
+    ]
+
+
+def scenario_moonbit_to_duckdb_nested(
+    duckdb_cli: str,
+    moonbit_cli: str,
+    out_dir: Path,
+    env: dict[str, str],
+) -> dict[str, Any]:
+    setup_sql = "SET GLOBAL quack_prepare_inline_rows = 1;\nSET GLOBAL quack_target_batch_bytes = 8192;"
+    checked: list[str] = []
+    fetch_rows = 3000
+    fetch_sql = _nested_fetch_sql(fetch_rows)
+    with duckdb_server(duckdb_cli, setup_sql=setup_sql) as (peer_port, _):
+        with recorder(peer_port, out_dir / "moonbit-to-duckdb-nested") as (port, records):
+            for case in NESTED_CASES:
+                parsed = _run_moonbit_query(moonbit_cli, port, case.sql, env)
+                cols = extract_moonbit_columns(
+                    parsed,
+                    expected_names=case.names,
+                    expected_types=case.wire_types,
+                )
+                assert cols == case.expected_columns, f"{case.id} mismatch: {cols!r} != {case.expected_columns!r}"
+                checked.append(case.id)
+
+            parsed_fetch = _run_moonbit_query(moonbit_cli, port, fetch_sql, env, inline_rows=0)
+            fetch_cols = extract_moonbit_columns(
+                parsed_fetch,
+                expected_names=_NESTED_FETCH_NAMES,
+                expected_types=_NESTED_FETCH_TYPES,
+            )
+            assert fetch_cols == _expected_nested_fetch_columns(fetch_rows), "nested FETCH row mismatch"
+            checked.append("nested_fetch_deferred")
+        trace_info = verify_multibatch_fetch_trace(records, require_ordered_indices=True)
+        return {"cases": checked, "fetch_rows": fetch_rows, **trace_info, "wire_exchanges": len(records)}
+
+
+def scenario_duckdb_to_moonbit_nested(
+    duckdb_cli: str,
+    moonbit_cli: str,
+    out_dir: Path,
+    env: dict[str, str],
+) -> dict[str, Any]:
+    checked: list[str] = []
+    fetch_rows = 4500
+    fetch_sql = _nested_fetch_sql(fetch_rows)
+    esc_fetch_sql = fetch_sql.replace("'", "''")
+    with moonbit_server(moonbit_cli, env) as (peer_port, _):
+        with recorder(peer_port, out_dir / "duckdb-to-moonbit-nested") as (port, records):
+            for case in NESTED_CASES:
+                _assert_duckdb_quack_query(duckdb_cli, port, case.sql, case)
+                checked.append(case.id)
+
+            desc_out = run(
+                duckdb_cli,
+                f"LOAD quack; DESCRIBE SELECT * FROM quack_query('quack:127.0.0.1:{port}', '{esc_fetch_sql}', token = '{TOKEN}');",
+            )
+            got_schema = [(line.split("|")[0], line.split("|")[1]) for line in desc_out.splitlines() if line]
+            expected_schema = list(zip(_NESTED_FETCH_NAMES, _NESTED_FETCH_TYPEOFS))
+            assert got_schema == expected_schema, f"nested_fetch DESCRIBE {got_schema!r} != {expected_schema!r}"
+
+            diff_out = run(
+                duckdb_cli,
+                f"""
+                LOAD quack;
+                WITH got AS (
+                  SELECT row_number() OVER () - 1 AS __idx, id, xs, st, m
+                  FROM quack_query('quack:127.0.0.1:{port}', '{esc_fetch_sql}', token = '{TOKEN}')
+                ),
+                expected AS (
+                  SELECT row_number() OVER () - 1 AS __idx, id, xs, st, m
+                  FROM ({fetch_sql})
+                )
+                SELECT count(*),
+                       count(*) FILTER (
+                         WHERE typeof(got.id) = 'INTEGER'
+                           AND typeof(got.xs) = 'INTEGER[]'
+                           AND typeof(got.st) = 'STRUCT(n INTEGER, s VARCHAR)'
+                           AND typeof(got.m) = 'MAP(VARCHAR, INTEGER)'
+                           AND got.id IS NOT DISTINCT FROM expected.id
+                           AND got.xs IS NOT DISTINCT FROM expected.xs
+                           AND got.st IS NOT DISTINCT FROM expected.st
+                           AND got.m IS NOT DISTINCT FROM expected.m
+                       )
+                FROM got FULL OUTER JOIN expected USING (__idx);
+                """,
+            )
+            assert diff_out == f"{fetch_rows}|{fetch_rows}", f"nested_fetch mismatch: {diff_out!r}"
+            checked.append("nested_fetch_deferred")
+        trace_info = verify_multibatch_fetch_trace(records, expected_data_batches=2, require_ordered_indices=False)
+        return {"cases": checked, "fetch_rows": fetch_rows, **trace_info, "wire_exchanges": len(records)}
+
+
+def scenario_wire_to_nested(
+    peer_cm: Any,
+    out_dir: Path,
+    subdir: str,
+    *,
+    is_upstream: bool,
+) -> dict[str, Any]:
+    fetch_rows = 3000 if is_upstream else 4500
+    fetch_case = ScalarCase(
+        id="nested_fetch_deferred",
+        group="nested",
+        sql=_nested_fetch_sql(fetch_rows),
+        names=_NESTED_FETCH_NAMES,
+        wire_types=_NESTED_FETCH_TYPES,
+        duckdb_typeofs=_NESTED_FETCH_TYPEOFS,
+        expected_columns=_expected_nested_fetch_columns(fetch_rows),
+        expected_duckdb_exprs=[],
+        expected_duckdb_texts=[],
+        rows=fetch_rows,
+    )
+    return _run_wire_typed_suite(
+        peer_cm,
+        out_dir,
+        subdir,
+        cases=NESTED_CASES,
+        const_probes=(
+            ("const_list_int", "SELECT [1, NULL, 3] AS xs FROM range(2048)", qw.ListType(qw.TYPE_INTEGER), [1, None, 3]),
+            ("const_list_null", "SELECT NULL::INTEGER[] AS xs FROM range(2048)", qw.ListType(qw.TYPE_INTEGER), None),
+            ("const_list_empty", "SELECT []::INTEGER[] AS xs FROM range(2048)", qw.ListType(qw.TYPE_INTEGER), []),
+            (
+                "const_struct",
+                "SELECT {'a': 1, 'b': 'x'} AS st FROM range(2048)",
+                qw.StructType((("a", qw.TYPE_INTEGER), ("b", qw.TYPE_VARCHAR))),
+                {"a": 1, "b": "x"},
+            ),
+            (
+                "const_struct_null",
+                "SELECT NULL::STRUCT(a INTEGER, b VARCHAR) AS st FROM range(2048)",
+                qw.StructType((("a", qw.TYPE_INTEGER), ("b", qw.TYPE_VARCHAR))),
+                None,
+            ),
+            ("const_map", "SELECT MAP(['k'], [1]) AS m FROM range(2048)", qw.MapType(qw.TYPE_VARCHAR, qw.TYPE_INTEGER), [("k", 1)]),
+            ("const_map_null", "SELECT NULL::MAP(VARCHAR, INTEGER) AS m FROM range(2048)", qw.MapType(qw.TYPE_VARCHAR, qw.TYPE_INTEGER), None),
+        ),
+        check_constant_encoding=is_upstream,
+        fetch_case=fetch_case,
+    )
+
+
+def _run_from_wire_duckdb_cases(
+    duckdb_cli: str,
+    out_dir: Path,
+    subdir: str,
+    cases_map: dict[str, tuple[ScalarCase, bool, bool]],
+) -> dict[str, Any]:
     checked: list[str] = []
 
     def prepare_fn(sql: str, qid: qw.QueryId, _conn: str) -> tuple[qw.Prepared, list[qw.Fetched]]:
         return _build_wire_server_response(sql, qid, cases_map)
 
     with wire_server(prepare_fn) as peer_port:
-        with recorder(peer_port, out_dir / "duckdb-from-wire-scalars") as (port, records):
+        with recorder(peer_port, out_dir / subdir) as (port, records):
             for key, (case, _use_fetch, use_const) in cases_map.items():
                 if use_const:
                     esc_q = key.replace("'", "''")
@@ -1922,15 +2657,20 @@ def scenario_from_wire_duckdb(duckdb_cli: str, out_dir: Path) -> dict[str, Any]:
         return {"cases": checked, "wire_exchanges": len(records)}
 
 
-def scenario_from_wire_moonbit(moonbit_cli: str, out_dir: Path, env: dict[str, str]) -> dict[str, Any]:
-    cases_map = _wire_server_cases()
+def _run_from_wire_moonbit_cases(
+    moonbit_cli: str,
+    out_dir: Path,
+    env: dict[str, str],
+    subdir: str,
+    cases_map: dict[str, tuple[ScalarCase, bool, bool]],
+) -> dict[str, Any]:
     checked: list[str] = []
 
     def prepare_fn(sql: str, qid: qw.QueryId, _conn: str) -> tuple[qw.Prepared, list[qw.Fetched]]:
         return _build_wire_server_response(sql, qid, cases_map)
 
     with wire_server(prepare_fn) as peer_port:
-        with recorder(peer_port, out_dir / "moonbit-from-wire-scalars") as (port, records):
+        with recorder(peer_port, out_dir / subdir) as (port, records):
             for key, (case, _use_fetch, _use_const) in cases_map.items():
                 parsed = _run_moonbit_query(moonbit_cli, port, key, env)
                 cols = extract_moonbit_columns(
@@ -1944,28 +2684,191 @@ def scenario_from_wire_moonbit(moonbit_cli: str, out_dir: Path, env: dict[str, s
         return {"cases": checked, "wire_exchanges": len(records)}
 
 
+def scenario_from_wire_duckdb(duckdb_cli: str, out_dir: Path) -> dict[str, Any]:
+    return _run_from_wire_duckdb_cases(duckdb_cli, out_dir, "duckdb-from-wire-scalars", _wire_server_cases())
+
+
+def scenario_from_wire_moonbit(moonbit_cli: str, out_dir: Path, env: dict[str, str]) -> dict[str, Any]:
+    return _run_from_wire_moonbit_cases(
+        moonbit_cli, out_dir, env, "moonbit-from-wire-scalars", _wire_server_cases()
+    )
+
+
+def scenario_from_wire_duckdb_nested(duckdb_cli: str, out_dir: Path) -> dict[str, Any]:
+    return _run_from_wire_duckdb_cases(duckdb_cli, out_dir, "duckdb-from-wire-nested", _wire_nested_server_cases())
+
+
+def scenario_from_wire_moonbit_nested(moonbit_cli: str, out_dir: Path, env: dict[str, str]) -> dict[str, Any]:
+    return _run_from_wire_moonbit_cases(
+        moonbit_cli, out_dir, env, "moonbit-from-wire-nested", _wire_nested_server_cases()
+    )
+
+
+def _encode_prepared_single_chunk(
+    raw_type: bytes,
+    col_name: str,
+    qid: qw.QueryId,
+    conn_id: str,
+    write_vector_fn: Callable[[qw.BinaryWriter], None],
+) -> bytes:
+    w = qw.BinaryWriter()
+    w.index_field(1, qw.MSG_PREPARE_RESPONSE)
+    w.text_field(2, conn_id)
+    w.index_field(3, qw.UNSET_INDEX)
+    w.end_object()
+    w.index_field(1, 1)
+    w.buf.extend(raw_type)
+    w.index_field(2, 1)
+    w.text(col_name)
+    w.index_field(4, 1)
+    w.bool(True)
+    w.field(300)
+    w.index_field(100, 1)
+    w.index_field(101, 1)
+    w.buf.extend(raw_type)
+    w.index_field(102, 1)
+    write_vector_fn(w)
+    w.end_object()
+    w.end_object()
+    w.query_id(5, qid)
+    w.end_object()
+    return bytes(w.buf)
+
+
+def _encode_raw_struct_fields(fields: list[tuple[str, bytes]]) -> bytes:
+    bw = qw.BinaryWriter()
+    bw.index_field(200, len(fields))
+    for name, raw_t in fields:
+        bw.field(0)
+        bw.text(name)
+        bw.field(1)
+        bw.buf.extend(raw_t)
+        bw.end_object()
+    return bytes(bw.buf)
+
+
+def _encode_raw_list_type(raw_child: bytes, *, type_id: int = qw.TYPE_LIST) -> bytes:
+    bw = qw.BinaryWriter()
+    bw.field(200)
+    bw.buf.extend(raw_child)
+    return qw.encode_raw_logical_type(type_id, info_type=qw.TYPE_INFO_LIST, info_body=bytes(bw.buf))
+
+
 def _refusal_type_payloads(qid: qw.QueryId, conn_id: str) -> list[tuple[str, bytes, tuple[str, ...]]]:
-    # Real DuckDB v2.0.1 LIST / STRUCT / ENUM LogicalTypeInfo payloads
-    list_body = qw.BinaryWriter()
-    list_body.field(200)
-    list_body.logical_type(qw.TYPE_INTEGER)
-    raw_list = qw.encode_raw_logical_type(101, info_type=qw.TYPE_INFO_LIST, info_body=bytes(list_body.buf))
+    w_int = qw.BinaryWriter()
+    w_int.logical_type(qw.TYPE_INTEGER)
+    raw_int = bytes(w_int.buf)
 
-    struct_body = qw.BinaryWriter()
-    struct_body.index_field(200, 1)
-    struct_body.field(0)
-    struct_body.text("a")
-    struct_body.field(1)
-    struct_body.logical_type(qw.TYPE_INTEGER)
-    struct_body.end_object()
-    raw_struct = qw.encode_raw_logical_type(100, info_type=qw.TYPE_INFO_STRUCT, info_body=bytes(struct_body.buf))
+    w_str = qw.BinaryWriter()
+    w_str.logical_type(qw.TYPE_VARCHAR)
+    raw_str = bytes(w_str.buf)
 
+    w_u8 = qw.BinaryWriter()
+    w_u8.logical_type(qw.TYPE_UTINYINT)
+    raw_u8 = bytes(w_u8.buf)
+
+    # TUPLE (110) with STRUCT_TYPE_INFO (5)
+    raw_tuple = qw.encode_raw_logical_type(
+        qw.TYPE_TUPLE,
+        info_type=qw.TYPE_INFO_STRUCT,
+        info_body=_encode_raw_struct_fields([("", raw_int), ("", raw_str)]),
+    )
+
+    # ARRAY (108) with ARRAY_TYPE_INFO (9)
+    array_body = qw.BinaryWriter()
+    array_body.field(200)
+    array_body.buf.extend(raw_int)
+    array_body.index_field(201, 2)
+    raw_array = qw.encode_raw_logical_type(qw.TYPE_ARRAY, info_type=qw.TYPE_INFO_ARRAY, info_body=bytes(array_body.buf))
+
+    # UNION (107) with STRUCT_TYPE_INFO (5)
+    raw_union = qw.encode_raw_logical_type(
+        qw.TYPE_UNION,
+        info_type=qw.TYPE_INFO_STRUCT,
+        info_body=_encode_raw_struct_fields([("", raw_u8), ("a", raw_int)]),
+    )
+
+    # ENUM (104) with ENUM_TYPE_INFO (6)
     enum_body = qw.BinaryWriter()
     enum_body.index_field(200, 2)
     enum_body.index_field(201, 2)
     enum_body.text("a")
     enum_body.text("b")
-    raw_enum = qw.encode_raw_logical_type(104, info_type=qw.TYPE_INFO_ENUM, info_body=bytes(enum_body.buf))
+    raw_enum = qw.encode_raw_logical_type(qw.TYPE_ENUM, info_type=qw.TYPE_INFO_ENUM, info_body=bytes(enum_body.buf))
+
+    # VARIANT (109) with STRUCT_TYPE_INFO (5)
+    raw_variant = qw.encode_raw_logical_type(
+        qw.TYPE_VARIANT,
+        info_type=qw.TYPE_INFO_STRUCT,
+        info_body=_encode_raw_struct_fields([("keys", raw_str), ("values", raw_int)]),
+    )
+
+    # Empty STRUCT (0 fields)
+    empty_struct_body = qw.BinaryWriter()
+    empty_struct_body.index_field(200, 0)
+    raw_empty_struct = qw.encode_raw_logical_type(
+        qw.TYPE_STRUCT, info_type=qw.TYPE_INFO_STRUCT, info_body=bytes(empty_struct_body.buf)
+    )
+
+    # MAP (102) with wrong child struct field names ('k', 'v')
+    bad_map_child = qw.encode_raw_logical_type(
+        qw.TYPE_STRUCT,
+        info_type=qw.TYPE_INFO_STRUCT,
+        info_body=_encode_raw_struct_fields([("k", raw_int), ("v", raw_str)]),
+    )
+    raw_bad_map_child = _encode_raw_list_type(bad_map_child, type_id=qw.TYPE_MAP)
+
+    # Wrong LogicalTypeInfoType combinations
+    raw_list_wrong_info = qw.encode_raw_logical_type(
+        qw.TYPE_LIST,
+        info_type=qw.TYPE_INFO_STRUCT,
+        info_body=_encode_raw_struct_fields([("a", raw_int)]),
+    )
+    raw_struct_wrong_info = _encode_raw_list_type(raw_int, type_id=qw.TYPE_STRUCT)
+    raw_map_wrong_info = qw.encode_raw_logical_type(
+        qw.TYPE_MAP,
+        info_type=qw.TYPE_INFO_STRUCT,
+        info_body=_encode_raw_struct_fields([("key", raw_str), ("value", raw_int)]),
+    )
+
+    # LogicalTypeInfo with type_alias / extension_info
+    alias_w = qw.BinaryWriter()
+    alias_w.index_field(100, qw.TYPE_LIST)
+    alias_w.field(101)
+    alias_w.bool(True)
+    alias_w.index_field(100, qw.TYPE_INFO_LIST)
+    alias_w.text_field(101, "my_list")
+    alias_w.field(200)
+    alias_w.buf.extend(raw_int)
+    alias_w.end_object()
+    alias_w.end_object()
+    raw_list_alias = bytes(alias_w.buf)
+
+    ext_w = qw.BinaryWriter()
+    ext_w.index_field(100, qw.TYPE_STRUCT)
+    ext_w.field(101)
+    ext_w.bool(True)
+    ext_w.index_field(100, qw.TYPE_INFO_STRUCT)
+    ext_w.field(103)
+    ext_w.bool(True)
+    ext_w.buf.extend(_encode_raw_struct_fields([("a", raw_int)]))
+    ext_w.end_object()
+    ext_w.end_object()
+    raw_struct_ext = bytes(ext_w.buf)
+
+    # Nesting depth > 16 (18 nested LISTs, plus Map^9 at wire depth 18)
+    deep_raw = raw_int
+    for _ in range(18):
+        deep_raw = _encode_raw_list_type(deep_raw)
+
+    raw_map9 = raw_int
+    for _ in range(9):
+        raw_map_child = qw.encode_raw_logical_type(
+            qw.TYPE_STRUCT,
+            info_type=qw.TYPE_INFO_STRUCT,
+            info_body=_encode_raw_struct_fields([("key", raw_int), ("value", raw_map9)]),
+        )
+        raw_map9 = _encode_raw_list_type(raw_map_child, type_id=qw.TYPE_MAP)
 
     def raw_dec(w: int, s: int, info_type: int = qw.TYPE_INFO_DECIMAL) -> bytes:
         bw = qw.BinaryWriter()
@@ -1983,9 +2886,20 @@ def _refusal_type_payloads(qid: qw.QueryId, conn_id: str) -> list[tuple[str, byt
     )
 
     specs = [
-        ("list_type_info_4", raw_list, ("LIST_TYPE_INFO", "101", "Unsupported")),
-        ("struct_type_info_5", raw_struct, ("STRUCT_TYPE_INFO", "100", "Unsupported")),
+        ("tuple_type_info_110", raw_tuple, ("110", "STRUCT_TYPE_INFO", "Unsupported")),
+        ("array_type_info_108", raw_array, ("ARRAY_TYPE_INFO", "108", "Unsupported")),
+        ("union_type_info_107", raw_union, ("107", "STRUCT_TYPE_INFO", "Unsupported")),
         ("enum_type_info_6", raw_enum, ("ENUM_TYPE_INFO", "104", "Unsupported")),
+        ("variant_type_info_109", raw_variant, ("109", "STRUCT_TYPE_INFO", "Unsupported")),
+        ("empty_struct", raw_empty_struct, ("empty STRUCT", "Malformed", "Unsupported")),
+        ("bad_map_child_fields", raw_bad_map_child, ("MAP child", "key", "Malformed", "Unsupported")),
+        ("list_wrong_info_5", raw_list_wrong_info, ("STRUCT_TYPE_INFO", "LIST", "Malformed", "Unsupported")),
+        ("struct_wrong_info_4", raw_struct_wrong_info, ("LIST_TYPE_INFO", "STRUCT", "Malformed", "Unsupported")),
+        ("map_wrong_info_5", raw_map_wrong_info, ("STRUCT_TYPE_INFO", "MAP", "Malformed", "Unsupported")),
+        ("list_type_alias", raw_list_alias, ("type_alias", "alias", "Unsupported")),
+        ("struct_extension_info", raw_struct_ext, ("extension_info", "Unsupported")),
+        ("depth_exceeds_16", deep_raw, ("nesting depth", "depth", "Limit", "Malformed", "Unsupported")),
+        ("map_depth_exceeds_16", raw_map9, ("nesting depth", "depth", "Limit", "Malformed", "Unsupported")),
         ("decimal_width_0", raw_dec(0, 0), ("DECIMAL(0, 0)", "invalid DECIMAL", "Malformed", "Unsupported")),
         ("decimal_width_39", raw_dec(39, 0), ("DECIMAL(39, 0)", "invalid DECIMAL", "Malformed", "Unsupported")),
         ("decimal_scale_gt_width", raw_dec(4, 5), ("DECIMAL(4, 5)", "invalid DECIMAL", "Malformed", "Unsupported")),
@@ -2002,9 +2916,197 @@ def _refusal_type_payloads(qid: qw.QueryId, conn_id: str) -> list[tuple[str, byt
     ]
 
 
+def _refusal_chunk_payloads(qid: qw.QueryId, conn_id: str) -> list[tuple[str, bytes, tuple[str, ...]]]:
+    w_sqlnull = qw.BinaryWriter()
+    w_sqlnull.logical_type(qw.TYPE_SQLNULL)
+    raw_sqlnull = bytes(w_sqlnull.buf)
+
+    w_list_int = qw.BinaryWriter()
+    w_list_int.logical_type(qw.ListType(qw.TYPE_INTEGER))
+    raw_list_int = bytes(w_list_int.buf)
+
+    w_map_si = qw.BinaryWriter()
+    w_map_si.logical_type(qw.MapType(qw.TYPE_VARCHAR, qw.TYPE_INTEGER))
+    raw_map_si = bytes(w_map_si.buf)
+
+    def write_bad_sqlnull(has_mask: bool, mask_bytes: bytes) -> Callable[[qw.BinaryWriter], None]:
+        def _fn(w: qw.BinaryWriter) -> None:
+            w.field(100)
+            w.bool(has_mask)
+            if has_mask:
+                w.field(101)
+                w.blob(mask_bytes)
+            w.index_field(102, 4)
+            w.fixed_s(-(1 << 31), 4)
+            w.end_object()
+
+        return _fn
+
+    def write_bad_list(offset: int, length: int) -> Callable[[qw.BinaryWriter], None]:
+        def _fn(w: qw.BinaryWriter) -> None:
+            w.field(100)
+            w.bool(False)
+            w.index_field(104, 2)
+            w.index_field(105, 1)
+            w.index_field(100, offset)
+            w.index_field(101, length)
+            w.end_object()
+            w.field(106)
+            w.vector(qw.TYPE_INTEGER, [10, 20])
+            w.end_object()
+
+        return _fn
+
+    def write_bad_map_null_key(w: qw.BinaryWriter) -> None:
+        w.field(100)
+        w.bool(False)
+        w.index_field(104, 1)
+        w.index_field(105, 1)
+        w.index_field(100, 0)
+        w.index_field(101, 1)
+        w.end_object()
+        w.field(106)
+        w.vector(qw.StructType((("key", qw.TYPE_VARCHAR), ("value", qw.TYPE_INTEGER))), [{"key": None, "value": 1}])
+        w.end_object()
+
+    def write_bad_map_null_entry(w: qw.BinaryWriter) -> None:
+        w.field(100)
+        w.bool(False)
+        w.index_field(104, 1)
+        w.index_field(105, 1)
+        w.index_field(100, 0)
+        w.index_field(101, 1)
+        w.end_object()
+        w.field(106)
+        w.vector(qw.StructType((("key", qw.TYPE_VARCHAR), ("value", qw.TYPE_INTEGER))), [None])
+        w.end_object()
+
+    def encode_overlapping_list_dos() -> bytes:
+        w = qw.BinaryWriter()
+        w.index_field(1, qw.MSG_PREPARE_RESPONSE)
+        w.text_field(2, conn_id)
+        w.index_field(3, qw.UNSET_INDEX)
+        w.end_object()
+        w.index_field(1, 1)
+        w.buf.extend(raw_list_int)
+        w.index_field(2, 1)
+        w.text("xs")
+        w.index_field(4, 1)
+        w.bool(True)
+        w.field(300)
+        w.index_field(100, 2048)
+        w.index_field(101, 1)
+        w.buf.extend(raw_list_int)
+        w.index_field(102, 1)
+        w.field(100)
+        w.bool(False)
+        w.index_field(104, 2000)
+        w.index_field(105, 2048)
+        for _ in range(2048):
+            w.index_field(100, 0)
+            w.index_field(101, 2000)
+            w.end_object()
+        w.field(106)
+        w.vector(qw.TYPE_INTEGER, [1] * 2000)
+        w.end_object()
+        w.end_object()
+        w.end_object()
+        w.query_id(5, qid)
+        w.end_object()
+        return bytes(w.buf)
+
+    def encode_multichunk_const_budget() -> bytes:
+        def write_const_chunk(w: qw.BinaryWriter) -> None:
+            w.index_field(100, 2048)
+            w.index_field(101, 1)
+            w.buf.extend(raw_list_int)
+            w.index_field(102, 1)
+            w.index_field(90, 2)
+            w.field(100)
+            w.bool(False)
+            w.index_field(104, 200)
+            w.index_field(105, 1)
+            w.index_field(100, 0)
+            w.index_field(101, 200)
+            w.end_object()
+            w.field(106)
+            w.vector(qw.TYPE_INTEGER, [1] * 200)
+            w.end_object()
+            w.end_object()
+
+        w = qw.BinaryWriter()
+        w.index_field(1, qw.MSG_PREPARE_RESPONSE)
+        w.text_field(2, conn_id)
+        w.index_field(3, qw.UNSET_INDEX)
+        w.end_object()
+        w.index_field(1, 1)
+        w.buf.extend(raw_list_int)
+        w.index_field(2, 1)
+        w.text("xs")
+        w.index_field(4, 2)
+        for _ in range(2):
+            w.bool(True)
+            w.field(300)
+            write_const_chunk(w)
+            w.end_object()
+        w.query_id(5, qid)
+        w.end_object()
+        return bytes(w.buf)
+
+    return [
+        (
+            "sqlnull_missing_mask",
+            _encode_prepared_single_chunk(raw_sqlnull, "n", qid, conn_id, write_bad_sqlnull(False, b"")),
+            ("SQLNULL", "Malformed", "Unsupported"),
+        ),
+        (
+            "sqlnull_valid_bit",
+            _encode_prepared_single_chunk(
+                raw_sqlnull, "n", qid, conn_id, write_bad_sqlnull(True, b"\xff\xff\xff\xff\xff\xff\xff\xff")
+            ),
+            ("SQLNULL", "Malformed", "Unsupported"),
+        ),
+        (
+            "list_offset_oob",
+            _encode_prepared_single_chunk(raw_list_int, "xs", qid, conn_id, write_bad_list(1, 2)),
+            ("out of bounds", "LIST", "Malformed"),
+        ),
+        (
+            "list_offset_length_overflow",
+            _encode_prepared_single_chunk(
+                raw_list_int, "xs", qid, conn_id, write_bad_list(0xFFFFFFFFFFFFFFFE, 4)
+            ),
+            ("out of bounds", "overflow", "LIST", "Malformed"),
+        ),
+        (
+            "map_null_key",
+            _encode_prepared_single_chunk(raw_map_si, "m", qid, conn_id, write_bad_map_null_key),
+            ("MAP key", "NULL", "Malformed"),
+        ),
+        (
+            "map_null_entry",
+            _encode_prepared_single_chunk(raw_map_si, "m", qid, conn_id, write_bad_map_null_entry),
+            ("MAP entry", "NULL", "Malformed"),
+        ),
+        (
+            "list_overlapping_slice_budget",
+            encode_overlapping_list_dos(),
+            ("cell budget", "Limit"),
+        ),
+        (
+            "multichunk_nested_budget",
+            encode_multichunk_const_budget(),
+            ("cell budget", "Limit"),
+        ),
+    ]
+
+
 def scenario_refusal_wire_codec() -> dict[str, Any]:
     refused: dict[str, str] = {}
-    for name, payload, hints in _refusal_type_payloads(qw.QueryId(0, 1), "refusal-conn"):
+    all_cases = _refusal_type_payloads(qw.QueryId(0, 1), "refusal-conn") + _refusal_chunk_payloads(
+        qw.QueryId(0, 2), "refusal-conn"
+    )
+    for name, payload, hints in all_cases:
         try:
             qw.decode_message(payload)
         except qw.WireError as exc:
@@ -2014,54 +3116,23 @@ def scenario_refusal_wire_codec() -> dict[str, Any]:
         else:
             raise AssertionError(f"quack_wire.decode_message unexpectedly accepted {name}")
 
-    # Also verify SQLNULL rejecting missing mask or valid (1) bit
-    for case_name, has_mask, mask_bytes in (
-        ("sqlnull_missing_mask", False, b""),
-        ("sqlnull_valid_bit", True, b"\xff\xff\xff\xff\xff\xff\xff\xff"),
-    ):
-        w_bad = qw.BinaryWriter()
-        w_bad.index_field(1, qw.MSG_PREPARE_RESPONSE)
-        w_bad.index_field(3, qw.UNSET_INDEX)
-        w_bad.end_object()
-        w_bad.index_field(1, 1)
-        w_bad.logical_type(qw.TYPE_SQLNULL)
-        w_bad.index_field(2, 1)
-        w_bad.text("n")
-        w_bad.index_field(4, 1)
-        w_bad.bool(True)
-        w_bad.field(300)
-        w_bad.index_field(100, 1)
-        w_bad.index_field(101, 1)
-        w_bad.logical_type(qw.TYPE_SQLNULL)
-        w_bad.index_field(102, 1)
-        w_bad.field(100)
-        w_bad.bool(has_mask)
-        if has_mask:
-            w_bad.field(101)
-            w_bad.blob(mask_bytes)
-        w_bad.index_field(102, 4)
-        w_bad.fixed_s(-(1 << 31), 4)
-        w_bad.end_object()
-        w_bad.end_object()
-        w_bad.end_object()
-        w_bad.query_id(5, qw.QueryId(0, 2))
-        w_bad.end_object()
-        try:
-            qw.decode_message(bytes(w_bad.buf))
-        except qw.WireError as exc:
-            refused[case_name] = str(exc)
-        else:
-            raise AssertionError(f"quack_wire.decode_message unexpectedly accepted {case_name}")
-
     return {"refused_cases": refused}
 
 
 def scenario_refusal_moonbit(moonbit_cli: str, env: dict[str, str]) -> dict[str, Any]:
     refused: dict[str, str] = {}
-    cases = {name: (payload, hints) for name, payload, hints in _refusal_type_payloads(qw.QueryId(0, 1), "wire-conn-1")}
+    cases = {
+        name: (payload, hints)
+        for name, payload, hints in (
+            _refusal_type_payloads(qw.QueryId(0, 1), "wire-conn-1")
+            + _refusal_chunk_payloads(qw.QueryId(0, 2), "wire-conn-1")
+        )
+    }
 
     def prepare_fn(sql: str, qid: qw.QueryId, conn_id: str) -> bytes:
-        for name, payload, _hints in _refusal_type_payloads(qid, conn_id):
+        for name, payload, _hints in (
+            _refusal_type_payloads(qid, conn_id) + _refusal_chunk_payloads(qid, conn_id)
+        ):
             if name == sql:
                 return payload
         raise KeyError(sql)
@@ -2079,17 +3150,17 @@ def scenario_refusal_moonbit(moonbit_cli: str, env: dict[str, str]) -> dict[str,
             )
             combined = (proc.stderr + "\n" + proc.stdout).strip()
             assert proc.returncode != 0, f"MoonBit client unexpectedly accepted {name}: {combined!r}"
-            assert any(tag in combined for tag in ("WireError.Unsupported", "WireError.Malformed")), (
-                f"MoonBit client error for {name} was not an explicit WireError refusal: {combined!r}"
-            )
+            assert any(
+                tag in combined for tag in ("WireError.Unsupported", "WireError.Malformed", "WireError.Limit")
+            ), f"MoonBit client error for {name} was not an explicit WireError refusal: {combined!r}"
             refused[f"client:{name}"] = combined
 
     with moonbit_server(moonbit_cli, env) as (mport, _):
         client = qw.QuackWireClient("127.0.0.1", mport, timeout=15.0)
         client.connect(TOKEN)
         for sql, expected_type in (
-            ("SELECT [1]::INTEGER[] AS xs", "List"),
-            ("SELECT {'a': 1} AS st", "Struct"),
+            ("SELECT ROW(1, 'a') AS tp", "Tuple"),
+            ("SELECT [1, 2]::INTEGER[2] AS arr", "Array"),
         ):
             ex = client.prepare(sql)
             assert isinstance(ex.response.body, qw.RemoteError), (
@@ -2190,6 +3261,14 @@ def main() -> int:
                 args.duckdb, args.moonbit, args.out, env, group="sqlnull", subdir="moonbit-to-duckdb-sqlnull"
             ),
         )
+        run_scenario(
+            results,
+            scenario_id="moonbit-to-duckdb-nested",
+            client_kind="real_client",
+            direction="MoonBit native → DuckDB v2.0.1",
+            trace_dir="moonbit-to-duckdb-nested",
+            fn=lambda _: scenario_moonbit_to_duckdb_nested(args.duckdb, args.moonbit, args.out, env),
+        )
         if args.browser:
             run_scenario(
                 results,
@@ -2271,6 +3350,14 @@ def main() -> int:
                 args.duckdb, args.moonbit, args.out, env, group="sqlnull", subdir="duckdb-to-moonbit-sqlnull"
             ),
         )
+        run_scenario(
+            results,
+            scenario_id="duckdb-to-moonbit-nested",
+            client_kind="real_client",
+            direction="DuckDB v2.0.1 → MoonBit native",
+            trace_dir="duckdb-to-moonbit-nested",
+            fn=lambda _: scenario_duckdb_to_moonbit_nested(args.duckdb, args.moonbit, args.out, env),
+        )
 
     # 3a. Wire Verifier -> DuckDB v2.0.1 (and DuckDB <- Wire Verifier server)
     run_scenario(
@@ -2312,6 +3399,27 @@ def main() -> int:
         direction="DuckDB v2.0.1 ← Wire verifier",
         trace_dir="duckdb-from-wire-scalars",
         fn=lambda _: scenario_from_wire_duckdb(args.duckdb, args.out),
+    )
+    run_scenario(
+        results,
+        scenario_id="wire-to-duckdb-nested",
+        client_kind="wire_verifier",
+        direction="Wire verifier → DuckDB v2.0.1",
+        trace_dir="wire-to-duckdb-nested",
+        fn=lambda _: scenario_wire_to_nested(
+            duckdb_server(args.duckdb, setup_sql="SET GLOBAL quack_target_batch_bytes = 8192;"),
+            args.out,
+            "wire-to-duckdb-nested",
+            is_upstream=True,
+        ),
+    )
+    run_scenario(
+        results,
+        scenario_id="duckdb-from-wire-nested",
+        client_kind="wire_verifier",
+        direction="DuckDB v2.0.1 ← Wire verifier",
+        trace_dir="duckdb-from-wire-nested",
+        fn=lambda _: scenario_from_wire_duckdb_nested(args.duckdb, args.out),
     )
 
     if not args.duckdb_only:
@@ -2359,6 +3467,24 @@ def main() -> int:
             direction="MoonBit native ← Wire verifier",
             trace_dir="moonbit-from-wire-scalars",
             fn=lambda _: scenario_from_wire_moonbit(args.moonbit, args.out, env),
+        )
+        run_scenario(
+            results,
+            scenario_id="wire-to-moonbit-nested",
+            client_kind="wire_verifier",
+            direction="Wire verifier → MoonBit native",
+            trace_dir="wire-to-moonbit-nested",
+            fn=lambda _: scenario_wire_to_nested(
+                moonbit_server(args.moonbit, env), args.out, "wire-to-moonbit-nested", is_upstream=False
+            ),
+        )
+        run_scenario(
+            results,
+            scenario_id="moonbit-from-wire-nested",
+            client_kind="wire_verifier",
+            direction="MoonBit native ← Wire verifier",
+            trace_dir="moonbit-from-wire-nested",
+            fn=lambda _: scenario_from_wire_moonbit_nested(args.moonbit, args.out, env),
         )
 
     # 4. Explicit Named Refusal Checks (excluded from upstream PASS counts!)

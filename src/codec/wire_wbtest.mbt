@@ -551,15 +551,19 @@ test "reject invalid DECIMAL precision/scale, wrong widths, and out-of-range mag
 
 ///|
 test "named refusal of unsupported LogicalTypeInfoType and mismatched type info" {
-  // Real DuckDB v2.0.1 wire bytes for ENUM, LIST, STRUCT, and VARCHAR COLLATE NOCASE.
+  // Real DuckDB v2.0.1 wire bytes for ENUM, UNION, ARRAY, VARIANT, TUPLE, and VARCHAR COLLATE NOCASE.
   let enum_msg = b"\x01\x00\x04\x03\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\xff\xff\x01\x00\x01\x64\x00\x68\x65\x00\x01\x64\x00\x06\xc8\x00\x02\xc9\x00\x02\x03\x73\x61\x64\x05\x68\x61\x70\x70\x79\xff\xff\xff\xff\x02\x00\x01\x13\x43\x41\x53\x54\x28\x27\x73\x61\x64\x27\x20\x41\x53\x20\x6d\x6f\x6f\x64\x29\x04\x00\x01\x01\x2c\x01\x64\x00\x01\x65\x00\x01\x64\x00\x68\x65\x00\x01\x64\x00\x06\xc8\x00\x02\xc9\x00\x02\x03\x73\x61\x64\x05\x68\x61\x70\x70\x79\xff\xff\xff\xff\x66\x00\x01\x64\x00\x00\x66\x00\x01\x00\xff\xff\xff\xff\xff\xff\x05\x00\x00\x13\xff\xff"
-  let list_msg = b"\x01\x00\x04\x03\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\xff\xff\x01\x00\x01\x64\x00\x65\x65\x00\x01\x64\x00\x04\xc8\x00\x64\x00\x0d\xff\xff\xff\xff\xff\xff\x02\x00\x01\x10\x6c\x69\x73\x74\x5f\x76\x61\x6c\x75\x65\x28\x31\x2c\x20\x32\x29\x04\x00\x01\x01\x2c\x01\x64\x00\x01\x65\x00\x01\x64\x00\x65\x65\x00\x01\x64\x00\x04\xc8\x00\x64\x00\x0d\xff\xff\xff\xff\xff\xff\x66\x00\x01\x64\x00\x00\x68\x00\x02\x69\x00\x01\x64\x00\x00\x65\x00\x02\xff\xff\x6a\x00\x64\x00\x00\x66\x00\x08\x01\x00\x00\x00\x02\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\x05\x00\x00\x14\xff\xff"
-  let struct_msg = b"\x01\x00\x04\x03\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\xff\xff\x01\x00\x01\x64\x00\x64\x65\x00\x01\x64\x00\x05\xc8\x00\x01\x00\x00\x01\x61\x01\x00\x64\x00\x0d\xff\xff\xff\xff\xff\xff\xff\xff\x02\x00\x01\x13\x73\x74\x72\x75\x63\x74\x5f\x70\x61\x63\x6b\x28\x61\x20\x3a\x3d\x20\x31\x29\x04\x00\x01\x01\x2c\x01\x64\x00\x01\x65\x00\x01\x64\x00\x64\x65\x00\x01\x64\x00\x05\xc8\x00\x01\x00\x00\x01\x61\x01\x00\x64\x00\x0d\xff\xff\xff\xff\xff\xff\xff\xff\x66\x00\x01\x64\x00\x00\x67\x00\x01\x64\x00\x00\x66\x00\x04\x01\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\x05\x00\x00\x15\xff\xff"
+  let tuple_msg = b"\x01\x00\x04\x03\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\xff\xff\x01\x00\x01\x64\x00\x6e\x65\x00\x01\x64\x00\x05\xc8\x00\x02\x00\x00\x00\x01\x00\x64\x00\x0d\xff\xff\xff\xff\x00\x00\x00\x01\x00\x64\x00\x19\xff\xff\xff\xff\xff\xff\xff\xff\x02\x00\x01\x03\x74\x75\x70\x04\x00\x01\x01\x2c\x01\x64\x00\x01\x65\x00\x01\x64\x00\x6e\x65\x00\x01\x64\x00\x05\xc8\x00\x02\x00\x00\x00\x01\x00\x64\x00\x0d\xff\xff\xff\xff\x00\x00\x00\x01\x00\x64\x00\x19\xff\xff\xff\xff\xff\xff\xff\xff\x66\x00\x01\x64\x00\x00\x67\x00\x02\x64\x00\x00\x66\x00\x04\x01\x00\x00\x00\xff\xff\x64\x00\x00\x6b\x00\x01\x6c\x00\x04\x01\x00\x00\x00\x6d\x00\x01\x61\xff\xff\xff\xff\xff\xff\xff\xff\x05\x00\x00\x01\xff\xff"
+  let array_msg = b"\x01\x00\x04\x03\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\xff\xff\x01\x00\x01\x64\x00\x6c\x65\x00\x01\x64\x00\x09\xc8\x00\x64\x00\x0d\xff\xff\xc9\x00\x02\xff\xff\xff\xff\x02\x00\x01\x03\x61\x72\x72\x04\x00\x01\x01\x2c\x01\x64\x00\x01\x65\x00\x01\x64\x00\x6c\x65\x00\x01\x64\x00\x09\xc8\x00\x64\x00\x0d\xff\xff\xc9\x00\x02\xff\xff\xff\xff\x66\x00\x01\x64\x00\x00\x67\x00\x02\x68\x00\x64\x00\x00\x66\x00\x08\x01\x00\x00\x00\x02\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\x05\x00\x00\x01\xff\xff"
+  let union_msg = b"\x01\x00\x04\x03\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\xff\xff\x01\x00\x01\x64\x00\x6b\x65\x00\x01\x64\x00\x05\xc8\x00\x02\x00\x00\x00\x01\x00\x64\x00\x1c\xff\xff\xff\xff\x00\x00\x03\x6e\x75\x6d\x01\x00\x64\x00\x0d\xff\xff\xff\xff\xff\xff\xff\xff\x02\x00\x01\x01\x75\x04\x00\x01\x01\x2c\x01\x64\x00\x01\x65\x00\x01\x64\x00\x6b\x65\x00\x01\x64\x00\x05\xc8\x00\x02\x00\x00\x00\x01\x00\x64\x00\x1c\xff\xff\xff\xff\x00\x00\x03\x6e\x75\x6d\x01\x00\x64\x00\x0d\xff\xff\xff\xff\xff\xff\xff\xff\x66\x00\x01\x64\x00\x00\x67\x00\x02\x64\x00\x00\x66\x00\x01\x00\xff\xff\x64\x00\x00\x66\x00\x04\x01\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\x05\x00\x00\x01\xff\xff"
+  let variant_msg = b"\x01\x00\x04\x03\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\xff\xff\x01\x00\x01\x64\x00\x6d\x65\x00\x01\x64\x00\x05\xc8\x00\x04\x00\x00\x04\x6b\x65\x79\x73\x01\x00\x64\x00\x65\x65\x00\x01\x64\x00\x04\xc8\x00\x64\x00\x19\xff\xff\xff\xff\xff\xff\xff\xff\x00\x00\x08\x63\x68\x69\x6c\x64\x72\x65\x6e\x01\x00\x64\x00\x65\x65\x00\x01\x64\x00\x04\xc8\x00\x64\x00\x64\x65\x00\x01\x64\x00\x05\xc8\x00\x02\x00\x00\x0a\x6b\x65\x79\x73\x5f\x69\x6e\x64\x65\x78\x01\x00\x64\x00\x1e\xff\xff\xff\xff\x00\x00\x0c\x76\x61\x6c\x75\x65\x73\x5f\x69\x6e\x64\x65\x78\x01\x00\x64\x00\x1e\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x00\x00\x06\x76\x61\x6c\x75\x65\x73\x01\x00\x64\x00\x65\x65\x00\x01\x64\x00\x04\xc8\x00\x64\x00\x64\x65\x00\x01\x64\x00\x05\xc8\x00\x02\x00\x00\x07\x74\x79\x70\x65\x5f\x69\x64\x01\x00\x64\x00\x1c\xff\xff\xff\xff\x00\x00\x0b\x62\x79\x74\x65\x5f\x6f\x66\x66\x73\x65\x74\x01\x00\x64\x00\x1e\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x00\x00\x04\x64\x61\x74\x61\x01\x00\x64\x00\x1a\xff\xff\xff\xff\xff\xff\xff\xff\x02\x00\x01\x01\x76\x04\x00\x01\x01\x2c\x01\x64\x00\x01\x65\x00\x01\x64\x00\x6d\x65\x00\x01\x64\x00\x05\xc8\x00\x04\x00\x00\x04\x6b\x65\x79\x73\x01\x00\x64\x00\x65\x65\x00\x01\x64\x00\x04\xc8\x00\x64\x00\x19\xff\xff\xff\xff\xff\xff\xff\xff\x00\x00\x08\x63\x68\x69\x6c\x64\x72\x65\x6e\x01\x00\x64\x00\x65\x65\x00\x01\x64\x00\x04\xc8\x00\x64\x00\x64\x65\x00\x01\x64\x00\x05\xc8\x00\x02\x00\x00\x0a\x6b\x65\x79\x73\x5f\x69\x6e\x64\x65\x78\x01\x00\x64\x00\x1e\xff\xff\xff\xff\x00\x00\x0c\x76\x61\x6c\x75\x65\x73\x5f\x69\x6e\x64\x65\x78\x01\x00\x64\x00\x1e\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x00\x00\x06\x76\x61\x6c\x75\x65\x73\x01\x00\x64\x00\x65\x65\x00\x01\x64\x00\x04\xc8\x00\x64\x00\x64\x65\x00\x01\x64\x00\x05\xc8\x00\x02\x00\x00\x07\x74\x79\x70\x65\x5f\x69\x64\x01\x00\x64\x00\x1c\xff\xff\xff\xff\x00\x00\x0b\x62\x79\x74\x65\x5f\x6f\x66\x66\x73\x65\x74\x01\x00\x64\x00\x1e\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x00\x00\x04\x64\x61\x74\x61\x01\x00\x64\x00\x1a\xff\xff\xff\xff\xff\xff\xff\xff\x66\x00\x01\x64\x00\x00\x67\x00\x04\x64\x00\x00\x68\x00\x00\x69\x00\x01\x64\x00\x00\x65\x00\x00\xff\xff\x6a\x00\x64\x00\x00\x6b\x00\x00\x6c\x00\x00\x6d\x00\x00\xff\xff\xff\xff\x64\x00\x00\x68\x00\x00\x69\x00\x01\x64\x00\x00\x65\x00\x00\xff\xff\x6a\x00\x64\x00\x00\x67\x00\x02\x64\x00\x00\x66\x00\x00\xff\xff\x64\x00\x00\x66\x00\x00\xff\xff\xff\xff\xff\xff\x64\x00\x00\x68\x00\x01\x69\x00\x01\x64\x00\x00\x65\x00\x01\xff\xff\x6a\x00\x64\x00\x00\x67\x00\x02\x64\x00\x00\x66\x00\x01\x05\xff\xff\x64\x00\x00\x66\x00\x04\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\x64\x00\x00\x6b\x00\x04\x6c\x00\x04\x04\x00\x00\x00\x6d\x00\x04\x01\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\x05\x00\x00\x01\xff\xff"
   let collate_msg = b"\x01\x00\x04\x03\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\xff\xff\x01\x00\x01\x64\x00\x19\x65\x00\x01\x64\x00\x03\xc8\x00\x06\x4e\x4f\x43\x41\x53\x45\xff\xff\xff\xff\x02\x00\x01\x23\x43\x41\x53\x54\x28\x27\x61\x27\x20\x41\x53\x20\x56\x41\x52\x43\x48\x41\x52\x29\x20\x43\x4f\x4c\x4c\x41\x54\x45\x20\x4e\x4f\x43\x41\x53\x45\x04\x00\x01\x01\x2c\x01\x64\x00\x01\x65\x00\x01\x64\x00\x19\x65\x00\x01\x64\x00\x03\xc8\x00\x06\x4e\x4f\x43\x41\x53\x45\xff\xff\xff\xff\x66\x00\x01\x64\x00\x00\x6b\x00\x01\x6c\x00\x04\x01\x00\x00\x00\x6d\x00\x01\x61\xff\xff\xff\xff\xff\xff\x05\x00\x00\x16\xff\xff"
   let duckdb_unsupported : Array[(Bytes, String)] = [
     (enum_msg, "ENUM_TYPE_INFO"),
-    (list_msg, "LIST_TYPE_INFO"),
-    (struct_msg, "STRUCT_TYPE_INFO"),
+    (tuple_msg, "TUPLE"),
+    (array_msg, "ARRAY"),
+    (union_msg, "UNION"),
+    (variant_msg, "VARIANT"),
     (collate_msg, "STRING_TYPE_INFO"),
   ]
   for pair in duckdb_unsupported {
@@ -573,8 +577,6 @@ test "named refusal of unsupported LogicalTypeInfoType and mismatched type info"
   let info_names : Array[(UInt64, String)] = [
     (1UL, "GENERIC_TYPE_INFO"),
     (3UL, "STRING_TYPE_INFO"),
-    (4UL, "LIST_TYPE_INFO"),
-    (5UL, "STRUCT_TYPE_INFO"),
     (6UL, "ENUM_TYPE_INFO"),
     (7UL, "UNBOUND_TYPE_INFO"),
     (8UL, "LEGACY_AGGREGATE_STATE_TYPE_INFO"),
@@ -594,6 +596,35 @@ test "named refusal of unsupported LogicalTypeInfoType and mismatched type info"
     w.field(end_object)
     w.field(end_object)
     expect_logical_type_error(Bytes::from_array(w.bytes), "Unsupported", item.1)
+  }
+  // Mismatched LIST_TYPE_INFO / STRUCT_TYPE_INFO and missing TypeInfo are Malformed.
+  let mismatched_infos : Array[(UInt64, UInt64, String)] = [
+    (13UL, 4UL, "LIST_TYPE_INFO"),
+    (13UL, 5UL, "STRUCT_TYPE_INFO"),
+    (100UL, 4UL, "STRUCT_TYPE_INFO"),
+    (101UL, 5UL, "LIST_TYPE_INFO"),
+    (102UL, 5UL, "LIST_TYPE_INFO"),
+  ]
+  for item in mismatched_infos {
+    let w : Writer = { bytes: [], }
+    w.index_field(100, item.0)
+    w.field(101)
+    w.fixed(1UL, 1)
+    w.index_field(100, item.1)
+    w.field(end_object)
+    w.field(end_object)
+    expect_logical_type_error(Bytes::from_array(w.bytes), "Malformed", item.2)
+  }
+  for
+    pair in [
+      (100UL, "StructTypeInfo"),
+      (101UL, "ListTypeInfo"),
+      (102UL, "ListTypeInfo"),
+    ] {
+    let w : Writer = { bytes: [], }
+    w.index_field(100, pair.0)
+    w.field(end_object)
+    expect_logical_type_error(Bytes::from_array(w.bytes), "Malformed", pair.1)
   }
   // DECIMAL without DecimalTypeInfo, non-DECIMAL with DecimalTypeInfo, invalid width/scale.
   let dec_no_info : Writer = { bytes: [], }
@@ -679,4 +710,824 @@ test "named refusal of unsupported LogicalTypeInfoType and mismatched type info"
     "Unsupported",
     "extension_info",
   )
+}
+
+///|
+fn write_validity(w : Writer, valid : Array[Bool]) -> Unit {
+  let all_valid = valid.all(x => x)
+  w.field(100)
+  w.fixed(if all_valid { 0UL } else { 1UL }, 1)
+  if !all_valid {
+    let size = (valid.length() + 63) / 64 * 8
+    w.index_field(101, size.to_uint64())
+    for i in 0..<size {
+      let mut byte = 255
+      for bit in 0..<8 {
+        let row = i * 8 + bit
+        if row < valid.length() && !valid[row] {
+          byte = byte ^ (1 << bit)
+        }
+      }
+      w.fixed(byte.to_uint64(), 1)
+    }
+  }
+}
+
+///|
+fn write_list_header(
+  w : Writer,
+  valid : Array[Bool],
+  list_size : UInt64,
+  entries : Array[(UInt64, UInt64)],
+  encoding~ : UInt64 = 0UL,
+) -> Unit {
+  if encoding != 0UL {
+    w.index_field(90, encoding)
+  }
+  write_validity(w, valid)
+  w.index_field(104, list_size)
+  w.index_field(105, entries.length().to_uint64())
+  for entry in entries {
+    w.index_field(100, entry.0)
+    w.index_field(101, entry.1)
+    w.field(end_object)
+  }
+  w.field(106)
+}
+
+///|
+fn expect_chunk_limit(bytes : Bytes, budget : Int32) -> Unit raise {
+  let reader : Reader = { bytes, position: 0, }
+  let res = Ok(reader.chunk(None, budget)) catch { e => Err(e) }
+  assert_true(res is Err(Limit(_)))
+}
+
+///|
+test "LIST, STRUCT, and MAP round-trip with NULLs, empty containers, nested scalars, and 0-row chunks" {
+  let dec4 = Type::Decimal(4, 2)
+  let dec38 = Type::Decimal(38, 18)
+  let dec_pos = Value::Decimal(0L, 1234UL)
+  let dec_neg = Value::Decimal(-1L, (-456L).reinterpret_as_uint64())
+  let dec38_val = Value::Decimal(669260594276348691L, 14143994781733811022UL)
+  let iv1 = Value::Interval(14, 3, 14706789012L)
+  let iv2 = Value::Interval(-12, -2, -500000L)
+  let cases : Array[(Type, Array[Value])] = [
+    (
+      List(Integer),
+      [
+        List([Signed(1L), Null, Signed(2L)]),
+        Null,
+        List([]),
+        List([Signed(-100L)]),
+      ],
+    ),
+    (List(SqlNull), [List([Null, Null]), Null, List([])]),
+    (List(dec4), [List([dec_pos, Null, dec_neg]), Null, List([])]),
+    (List(Interval), [List([iv1, Null, iv2]), Null]),
+    (
+      Struct([
+        ("i", Integer),
+        ("s", Varchar),
+        ("d", dec38),
+        ("iv", Interval),
+        ("n", SqlNull),
+      ]),
+      [
+        Struct([Signed(7L), Text("duck"), dec38_val, iv1, Null]),
+        Null,
+        Struct([Null, Null, Null, Null, Null]),
+      ],
+    ),
+    (
+      Map(Varchar, Integer),
+      [
+        Map([(Text("a"), Signed(1L)), (Text("b"), Null)]),
+        Null,
+        Map([]),
+        Map([(Text("c"), Signed(-5L))]),
+      ],
+    ),
+    (Map(SqlNull, SqlNull), [Map([]), Null]),
+    (
+      Map(dec4, Interval),
+      [Map([(dec_pos, iv1), (dec_neg, Null)]), Null, Map([])],
+    ),
+    (
+      Map(Struct([("id", Integer)]), List(Interval)),
+      [
+        Map([
+          (Struct([Signed(1L)]), List([iv1, Null])),
+          (Struct([Null]), List([])),
+        ]),
+        Null,
+      ],
+    ),
+    (
+      List(Struct([("m", Map(Varchar, List(Decimal(9, 2))))])),
+      [
+        List([
+          Struct([
+            Map([
+              (Text("k"), List([Decimal(0L, 12345UL), Null])),
+              (Text("empty"), List([])),
+            ]),
+          ]),
+          Null,
+          Struct([Null]),
+        ]),
+        Null,
+        List([]),
+      ],
+    ),
+  ]
+  for entry in cases {
+    round_trip_message(single_column_message(entry.0, entry.1))
+    round_trip_message(single_column_message(entry.0, []))
+    round_trip_message({
+      connection: "c1",
+      query: None,
+      body: Prepared(
+        { types: [entry.0], names: ["c"], chunks: [], more: false, },
+        { upper: 0L, lower: 99UL, },
+      ),
+    })
+  }
+  // Multi-word validity bitmaps (> 64 rows) for nested types and Fetched batch round-trip.
+  let long_lists = Array::makei(67, i => {
+    if i % 3 == 0 {
+      Value::Null
+    } else {
+      List([Signed(i.to_int64()), Null])
+    }
+  })
+  let long_structs = Array::makei(67, i => {
+    if i % 4 == 0 {
+      Value::Null
+    } else {
+      Struct([Signed(i.to_int64()), if i % 2 == 0 { Null } else { Text("ok") }])
+    }
+  })
+  let long_maps = Array::makei(67, i => {
+    if i % 5 == 0 {
+      Value::Null
+    } else {
+      Map([(Text("k"), Signed(i.to_int64()))])
+    }
+  })
+  let batch_types : Array[Type] = [
+    List(Integer),
+    Struct([("id", Integer), ("tag", Varchar)]),
+    Map(Varchar, Integer),
+  ]
+  round_trip_message({
+    connection: "c1",
+    query: Some(1UL),
+    body: Fetched({
+      types: batch_types,
+      chunks: [{ rows: 67, columns: [long_lists, long_structs, long_maps], }],
+      index: Some(1UL),
+      total: None,
+    }),
+  })
+}
+
+///|
+test "real DuckDB v2.0.1 LIST, STRUCT, MAP, and CONSTANT_VECTOR wire bytes match encoder" {
+  let list_msg = b"\x01\x00\x04\x03\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\xff\xff\x01\x00\x01\x64\x00\x65\x65\x00\x01\x64\x00\x04\xc8\x00\x64\x00\x0d\xff\xff\xff\xff\xff\xff\x02\x00\x01\x10\x6c\x69\x73\x74\x5f\x76\x61\x6c\x75\x65\x28\x31\x2c\x20\x32\x29\x04\x00\x01\x01\x2c\x01\x64\x00\x01\x65\x00\x01\x64\x00\x65\x65\x00\x01\x64\x00\x04\xc8\x00\x64\x00\x0d\xff\xff\xff\xff\xff\xff\x66\x00\x01\x64\x00\x00\x68\x00\x02\x69\x00\x01\x64\x00\x00\x65\x00\x02\xff\xff\x6a\x00\x64\x00\x00\x66\x00\x08\x01\x00\x00\x00\x02\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\x05\x00\x00\x14\xff\xff"
+  let struct_msg = b"\x01\x00\x04\x03\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\xff\xff\x01\x00\x01\x64\x00\x64\x65\x00\x01\x64\x00\x05\xc8\x00\x01\x00\x00\x01\x61\x01\x00\x64\x00\x0d\xff\xff\xff\xff\xff\xff\xff\xff\x02\x00\x01\x13\x73\x74\x72\x75\x63\x74\x5f\x70\x61\x63\x6b\x28\x61\x20\x3a\x3d\x20\x31\x29\x04\x00\x01\x01\x2c\x01\x64\x00\x01\x65\x00\x01\x64\x00\x64\x65\x00\x01\x64\x00\x05\xc8\x00\x01\x00\x00\x01\x61\x01\x00\x64\x00\x0d\xff\xff\xff\xff\xff\xff\xff\xff\x66\x00\x01\x64\x00\x00\x67\x00\x01\x64\x00\x00\x66\x00\x04\x01\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\x05\x00\x00\x15\xff\xff"
+  let list_empty = b"\x01\x00\x04\x03\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\xff\xff\x01\x00\x01\x64\x00\x65\x65\x00\x01\x64\x00\x04\xc8\x00\x64\x00\x01\xff\xff\xff\xff\xff\xff\x02\x00\x01\x09\x65\x6d\x70\x74\x79\x5f\x6c\x73\x74\x04\x00\x01\x01\x2c\x01\x64\x00\x01\x65\x00\x01\x64\x00\x65\x65\x00\x01\x64\x00\x04\xc8\x00\x64\x00\x01\xff\xff\xff\xff\xff\xff\x66\x00\x01\x64\x00\x00\x68\x00\x00\x69\x00\x01\x64\x00\x00\x65\x00\x00\xff\xff\x6a\x00\x64\x00\x00\x66\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\x05\x00\x00\x01\xff\xff"
+  let list_null = b"\x01\x00\x04\x03\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\xff\xff\x01\x00\x01\x64\x00\x65\x65\x00\x01\x64\x00\x04\xc8\x00\x64\x00\x0d\xff\xff\xff\xff\xff\xff\x02\x00\x01\x08\x6e\x75\x6c\x6c\x5f\x6c\x73\x74\x04\x00\x01\x01\x2c\x01\x64\x00\x01\x65\x00\x01\x64\x00\x65\x65\x00\x01\x64\x00\x04\xc8\x00\x64\x00\x0d\xff\xff\xff\xff\xff\xff\x66\x00\x01\x64\x00\x01\x65\x00\x08\xfe\xff\xff\xff\xff\xff\xff\xff\x68\x00\x00\x69\x00\x01\x64\x00\x00\x65\x00\x00\xff\xff\x6a\x00\x64\x00\x00\x66\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\x05\x00\x00\x01\xff\xff"
+  let struct_outer_null = b"\x01\x00\x04\x03\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\xff\xff\x01\x00\x01\x64\x00\x64\x65\x00\x01\x64\x00\x05\xc8\x00\x02\x00\x00\x01\x61\x01\x00\x64\x00\x0d\xff\xff\xff\xff\x00\x00\x01\x62\x01\x00\x64\x00\x19\xff\xff\xff\xff\xff\xff\xff\xff\x02\x00\x01\x06\x73\x74\x5f\x6f\x75\x74\x04\x00\x01\x01\x2c\x01\x64\x00\x01\x65\x00\x01\x64\x00\x64\x65\x00\x01\x64\x00\x05\xc8\x00\x02\x00\x00\x01\x61\x01\x00\x64\x00\x0d\xff\xff\xff\xff\x00\x00\x01\x62\x01\x00\x64\x00\x19\xff\xff\xff\xff\xff\xff\xff\xff\x66\x00\x01\x64\x00\x01\x65\x00\x08\xfe\xff\xff\xff\xff\xff\xff\xff\x67\x00\x02\x64\x00\x01\x65\x00\x08\xfe\xff\xff\xff\xff\xff\xff\xff\x66\x00\x04\x00\x00\x00\x80\xff\xff\x64\x00\x01\x65\x00\x08\xfe\xff\xff\xff\xff\xff\xff\xff\x6b\x00\x00\x6c\x00\x04\x00\x00\x00\x00\x6d\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\x05\x00\x00\x01\xff\xff"
+  let map_basic = b"\x01\x00\x04\x03\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\xff\xff\x01\x00\x01\x64\x00\x66\x65\x00\x01\x64\x00\x04\xc8\x00\x64\x00\x64\x65\x00\x01\x64\x00\x05\xc8\x00\x02\x00\x00\x03\x6b\x65\x79\x01\x00\x64\x00\x19\xff\xff\xff\xff\x00\x00\x05\x76\x61\x6c\x75\x65\x01\x00\x64\x00\x0d\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x02\x00\x01\x02\x6d\x70\x04\x00\x01\x01\x2c\x01\x64\x00\x01\x65\x00\x01\x64\x00\x66\x65\x00\x01\x64\x00\x04\xc8\x00\x64\x00\x64\x65\x00\x01\x64\x00\x05\xc8\x00\x02\x00\x00\x03\x6b\x65\x79\x01\x00\x64\x00\x19\xff\xff\xff\xff\x00\x00\x05\x76\x61\x6c\x75\x65\x01\x00\x64\x00\x0d\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x66\x00\x01\x64\x00\x00\x68\x00\x02\x69\x00\x01\x64\x00\x00\x65\x00\x02\xff\xff\x6a\x00\x64\x00\x00\x67\x00\x02\x64\x00\x00\x6b\x00\x02\x6c\x00\x08\x01\x00\x00\x00\x01\x00\x00\x00\x6d\x00\x02\x61\x62\xff\xff\x64\x00\x01\x65\x00\x08\xfd\xff\xff\xff\xff\xff\xff\xff\x66\x00\x08\x01\x00\x00\x00\x00\x00\x00\x80\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x05\x00\x00\x01\xff\xff"
+  let map_empty = b"\x01\x00\x04\x03\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\xff\xff\x01\x00\x01\x64\x00\x66\x65\x00\x01\x64\x00\x04\xc8\x00\x64\x00\x64\x65\x00\x01\x64\x00\x05\xc8\x00\x02\x00\x00\x03\x6b\x65\x79\x01\x00\x64\x00\x01\xff\xff\xff\xff\x00\x00\x05\x76\x61\x6c\x75\x65\x01\x00\x64\x00\x01\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x02\x00\x01\x08\x65\x6d\x70\x74\x79\x5f\x6d\x70\x04\x00\x01\x01\x2c\x01\x64\x00\x01\x65\x00\x01\x64\x00\x66\x65\x00\x01\x64\x00\x04\xc8\x00\x64\x00\x64\x65\x00\x01\x64\x00\x05\xc8\x00\x02\x00\x00\x03\x6b\x65\x79\x01\x00\x64\x00\x01\xff\xff\xff\xff\x00\x00\x05\x76\x61\x6c\x75\x65\x01\x00\x64\x00\x01\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x66\x00\x01\x64\x00\x00\x68\x00\x00\x69\x00\x01\x64\x00\x00\x65\x00\x00\xff\xff\x6a\x00\x64\x00\x00\x67\x00\x02\x64\x00\x00\x66\x00\x00\xff\xff\x64\x00\x00\x66\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x05\x00\x00\x01\xff\xff"
+  let nested = b"\x01\x00\x04\x03\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\xff\xff\x01\x00\x01\x64\x00\x65\x65\x00\x01\x64\x00\x04\xc8\x00\x64\x00\x64\x65\x00\x01\x64\x00\x05\xc8\x00\x01\x00\x00\x01\x61\x01\x00\x64\x00\x66\x65\x00\x01\x64\x00\x04\xc8\x00\x64\x00\x64\x65\x00\x01\x64\x00\x05\xc8\x00\x02\x00\x00\x03\x6b\x65\x79\x01\x00\x64\x00\x19\xff\xff\xff\xff\x00\x00\x05\x76\x61\x6c\x75\x65\x01\x00\x64\x00\x1b\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x02\x00\x01\x01\x6e\x04\x00\x01\x01\x2c\x01\x64\x00\x01\x65\x00\x01\x64\x00\x65\x65\x00\x01\x64\x00\x04\xc8\x00\x64\x00\x64\x65\x00\x01\x64\x00\x05\xc8\x00\x01\x00\x00\x01\x61\x01\x00\x64\x00\x66\x65\x00\x01\x64\x00\x04\xc8\x00\x64\x00\x64\x65\x00\x01\x64\x00\x05\xc8\x00\x02\x00\x00\x03\x6b\x65\x79\x01\x00\x64\x00\x19\xff\xff\xff\xff\x00\x00\x05\x76\x61\x6c\x75\x65\x01\x00\x64\x00\x1b\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x66\x00\x01\x64\x00\x00\x68\x00\x01\x69\x00\x01\x64\x00\x00\x65\x00\x01\xff\xff\x6a\x00\x64\x00\x00\x67\x00\x01\x64\x00\x00\x68\x00\x01\x69\x00\x01\x64\x00\x00\x65\x00\x01\xff\xff\x6a\x00\x64\x00\x00\x67\x00\x02\x64\x00\x00\x6b\x00\x01\x6c\x00\x04\x01\x00\x00\x00\x6d\x00\x01\x6b\xff\xff\x64\x00\x00\x66\x00\x10\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x05\x00\x00\x01\xff\xff"
+  let exact : Array[(Bytes, Message)] = [
+    (
+      list_msg,
+      single_column_message(
+        List(Integer),
+        [List([Signed(1L), Signed(2L)])],
+        name="list_value(1, 2)",
+        id_lower=20UL,
+      ),
+    ),
+    (
+      struct_msg,
+      single_column_message(
+        Struct([("a", Integer)]),
+        [Struct([Signed(1L)])],
+        name="struct_pack(a := 1)",
+        id_lower=21UL,
+      ),
+    ),
+    (
+      list_empty,
+      single_column_message(List(SqlNull), [List([])], name="empty_lst"),
+    ),
+    (list_null, single_column_message(List(Integer), [Null], name="null_lst")),
+    (
+      map_empty,
+      single_column_message(Map(SqlNull, SqlNull), [Map([])], name="empty_mp"),
+    ),
+    (
+      nested,
+      single_column_message(
+        List(Struct([("a", Map(Varchar, Interval))])),
+        [List([Struct([Map([(Text("k"), Interval(0, 1, 0L))])])])],
+        name="n",
+      ),
+    ),
+  ]
+  for item in exact {
+    @debug.assert_eq(decode(item.0), item.1)
+    assert_eq(encode(item.1), item.0)
+  }
+  let decode_only : Array[(Bytes, Message)] = [
+    (
+      struct_outer_null,
+      single_column_message(
+        Struct([("a", Integer), ("b", Varchar)]),
+        [Null],
+        name="st_out",
+      ),
+    ),
+    (
+      map_basic,
+      single_column_message(
+        Map(Varchar, Integer),
+        [Map([(Text("a"), Signed(1L)), (Text("b"), Null)])],
+        name="mp",
+      ),
+    ),
+  ]
+  for item in decode_only {
+    @debug.assert_eq(decode(item.0), item.1)
+    @debug.assert_eq(decode(encode(item.1)), item.1)
+  }
+  // Real DuckDB v2.0.1 CONSTANT_VECTOR (encoding = 2) for 2048 rows of LIST/STRUCT/MAP (valid and NULL).
+  let const_list_2048 = b"\x01\x00\x04\x03\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\xff\xff\x01\x00\x01\x64\x00\x65\x65\x00\x01\x64\x00\x04\xc8\x00\x64\x00\x0d\xff\xff\xff\xff\xff\xff\x02\x00\x01\x10\x6c\x69\x73\x74\x5f\x76\x61\x6c\x75\x65\x28\x31\x2c\x20\x32\x29\x04\x00\x01\x01\x2c\x01\x64\x00\x80\x10\x65\x00\x01\x64\x00\x65\x65\x00\x01\x64\x00\x04\xc8\x00\x64\x00\x0d\xff\xff\xff\xff\xff\xff\x66\x00\x01\x5a\x00\x02\x64\x00\x00\x68\x00\x02\x69\x00\x01\x64\x00\x00\x65\x00\x02\xff\xff\x6a\x00\x64\x00\x00\x66\x00\x08\x01\x00\x00\x00\x02\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\x05\x00\x00\x01\xff\xff"
+  let const_null_list_2048 = b"\x01\x00\x04\x03\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\xff\xff\x01\x00\x01\x64\x00\x65\x65\x00\x01\x64\x00\x04\xc8\x00\x64\x00\x0d\xff\xff\xff\xff\xff\xff\x02\x00\x01\x17\x43\x41\x53\x54\x28\x4e\x55\x4c\x4c\x20\x41\x53\x20\x49\x4e\x54\x45\x47\x45\x52\x5b\x5d\x29\x04\x00\x01\x01\x2c\x01\x64\x00\x80\x10\x65\x00\x01\x64\x00\x65\x65\x00\x01\x64\x00\x04\xc8\x00\x64\x00\x0d\xff\xff\xff\xff\xff\xff\x66\x00\x01\x5a\x00\x02\x64\x00\x01\x65\x00\x08\xfe\xff\xff\xff\xff\xff\xff\xff\x68\x00\x01\x69\x00\x01\x64\x00\x00\x65\x00\x00\xff\xff\x6a\x00\x64\x00\x01\x65\x00\x08\xfe\xff\xff\xff\xff\xff\xff\xff\x66\x00\x04\x00\x00\x00\x80\xff\xff\xff\xff\xff\xff\xff\xff\x05\x00\x00\x01\xff\xff"
+  let const_null_struct_2048 = b"\x01\x00\x04\x03\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\xff\xff\x01\x00\x01\x64\x00\x64\x65\x00\x01\x64\x00\x05\xc8\x00\x01\x00\x00\x01\x61\x01\x00\x64\x00\x0d\xff\xff\xff\xff\xff\xff\xff\xff\x02\x00\x01\x1f\x43\x41\x53\x54\x28\x4e\x55\x4c\x4c\x20\x41\x53\x20\x53\x54\x52\x55\x43\x54\x28\x61\x20\x49\x4e\x54\x45\x47\x45\x52\x29\x29\x04\x00\x01\x01\x2c\x01\x64\x00\x80\x10\x65\x00\x01\x64\x00\x64\x65\x00\x01\x64\x00\x05\xc8\x00\x01\x00\x00\x01\x61\x01\x00\x64\x00\x0d\xff\xff\xff\xff\xff\xff\xff\xff\x66\x00\x01\x5a\x00\x02\x64\x00\x01\x65\x00\x08\xfe\xff\xff\xff\xff\xff\xff\xff\x67\x00\x01\x64\x00\x01\x65\x00\x08\xfe\xff\xff\xff\xff\xff\xff\xff\x66\x00\x04\x00\x00\x00\x80\xff\xff\xff\xff\xff\xff\xff\xff\x05\x00\x00\x01\xff\xff"
+  let const_map_2048 = b"\x01\x00\x04\x03\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\xff\xff\x01\x00\x01\x64\x00\x66\x65\x00\x01\x64\x00\x04\xc8\x00\x64\x00\x64\x65\x00\x01\x64\x00\x05\xc8\x00\x02\x00\x00\x03\x6b\x65\x79\x01\x00\x64\x00\x19\xff\xff\xff\xff\x00\x00\x05\x76\x61\x6c\x75\x65\x01\x00\x64\x00\x0d\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x02\x00\x01\x25\x22\x6d\x61\x70\x22\x28\x6c\x69\x73\x74\x5f\x76\x61\x6c\x75\x65\x28\x27\x61\x27\x29\x2c\x20\x6c\x69\x73\x74\x5f\x76\x61\x6c\x75\x65\x28\x31\x29\x29\x04\x00\x01\x01\x2c\x01\x64\x00\x80\x10\x65\x00\x01\x64\x00\x66\x65\x00\x01\x64\x00\x04\xc8\x00\x64\x00\x64\x65\x00\x01\x64\x00\x05\xc8\x00\x02\x00\x00\x03\x6b\x65\x79\x01\x00\x64\x00\x19\xff\xff\xff\xff\x00\x00\x05\x76\x61\x6c\x75\x65\x01\x00\x64\x00\x0d\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x66\x00\x01\x5a\x00\x02\x64\x00\x00\x68\x00\x01\x69\x00\x01\x64\x00\x00\x65\x00\x01\xff\xff\x6a\x00\x64\x00\x00\x67\x00\x02\x64\x00\x00\x6b\x00\x01\x6c\x00\x04\x01\x00\x00\x00\x6d\x00\x01\x61\xff\xff\x64\x00\x00\x66\x00\x04\x01\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x05\x00\x00\x01\xff\xff"
+  let const_null_map_2048 = b"\x01\x00\x04\x03\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\xff\xff\x01\x00\x01\x64\x00\x66\x65\x00\x01\x64\x00\x04\xc8\x00\x64\x00\x64\x65\x00\x01\x64\x00\x05\xc8\x00\x02\x00\x00\x03\x6b\x65\x79\x01\x00\x64\x00\x19\xff\xff\xff\xff\x00\x00\x05\x76\x61\x6c\x75\x65\x01\x00\x64\x00\x0d\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x02\x00\x01\x23\x43\x41\x53\x54\x28\x4e\x55\x4c\x4c\x20\x41\x53\x20\x4d\x41\x50\x28\x56\x41\x52\x43\x48\x41\x52\x2c\x20\x49\x4e\x54\x45\x47\x45\x52\x29\x29\x04\x00\x01\x01\x2c\x01\x64\x00\x80\x10\x65\x00\x01\x64\x00\x66\x65\x00\x01\x64\x00\x04\xc8\x00\x64\x00\x64\x65\x00\x01\x64\x00\x05\xc8\x00\x02\x00\x00\x03\x6b\x65\x79\x01\x00\x64\x00\x19\xff\xff\xff\xff\x00\x00\x05\x76\x61\x6c\x75\x65\x01\x00\x64\x00\x0d\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x66\x00\x01\x5a\x00\x02\x64\x00\x01\x65\x00\x08\xfe\xff\xff\xff\xff\xff\xff\xff\x68\x00\x01\x69\x00\x01\x64\x00\x00\x65\x00\x00\xff\xff\x6a\x00\x64\x00\x01\x65\x00\x08\xfe\xff\xff\xff\xff\xff\xff\xff\x67\x00\x02\x64\x00\x01\x65\x00\x08\xfe\xff\xff\xff\xff\xff\xff\xff\x6b\x00\x00\x6c\x00\x04\x00\x00\x00\x00\x6d\x00\x00\xff\xff\x64\x00\x01\x65\x00\x08\xfe\xff\xff\xff\xff\xff\xff\xff\x66\x00\x04\x00\x00\x00\x80\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x05\x00\x00\x01\xff\xff"
+  @debug.assert_eq(
+    decode(const_list_2048),
+    single_column_message(
+      List(Integer),
+      Array::make(2048, Value::List([Signed(1L), Signed(2L)])),
+      name="list_value(1, 2)",
+    ),
+  )
+  @debug.assert_eq(
+    decode(const_null_list_2048),
+    single_column_message(
+      List(Integer),
+      Array::make(2048, Value::Null),
+      name="CAST(NULL AS INTEGER[])",
+    ),
+  )
+  @debug.assert_eq(
+    decode(const_null_struct_2048),
+    single_column_message(
+      Struct([("a", Integer)]),
+      Array::make(2048, Value::Null),
+      name="CAST(NULL AS STRUCT(a INTEGER))",
+    ),
+  )
+  @debug.assert_eq(
+    decode(const_map_2048),
+    single_column_message(
+      Map(Varchar, Integer),
+      Array::make(2048, Value::Map([(Text("a"), Signed(1L))])),
+      name="\"map\"(list_value('a'), list_value(1))",
+    ),
+  )
+  @debug.assert_eq(
+    decode(const_null_map_2048),
+    single_column_message(
+      Map(Varchar, Integer),
+      Array::make(2048, Value::Null),
+      name="CAST(NULL AS MAP(VARCHAR, INTEGER))",
+    ),
+  )
+}
+
+///|
+test "nested CONSTANT_VECTOR decoding inside LIST and STRUCT and rows=0 guard" {
+  // STRUCT(a INTEGER, b VARCHAR) with CONSTANT_VECTOR child "a" and flat child "b".
+  let struct_w : Writer = { bytes: [], }
+  write_validity(struct_w, [true, true, true])
+  struct_w.index_field(103, 2UL)
+  struct_w.index_field(90, 2UL)
+  struct_w.vector(Integer, [Signed(42L)])
+  struct_w.vector(Varchar, [Text("x"), Null, Text("z")])
+  struct_w.field(end_object)
+  let struct_r : Reader = {
+    bytes: Bytes::from_array(struct_w.bytes),
+    position: 0,
+  }
+  @debug.assert_eq(
+    struct_r.vector(Struct([("a", Integer), ("b", Varchar)]), 3),
+    [
+      Struct([Signed(42L), Text("x")]),
+      Struct([Signed(42L), Null]),
+      Struct([Signed(42L), Text("z")]),
+    ],
+  )
+  // LIST(INTEGER) with CONSTANT_VECTOR child.
+  let list_w : Writer = { bytes: [], }
+  write_list_header(list_w, [true, true], 4UL, [(0UL, 2UL), (2UL, 2UL)])
+  list_w.index_field(90, 2UL)
+  list_w.vector(Integer, [Signed(7L)])
+  list_w.field(end_object)
+  let list_r : Reader = { bytes: Bytes::from_array(list_w.bytes), position: 0, }
+  @debug.assert_eq(list_r.vector(List(Integer), 2), [
+    List([Signed(7L), Signed(7L)]),
+    List([Signed(7L), Signed(7L)]),
+  ])
+  // Guard encoding = 2 on rows == 0 (outer and nested child when list_size == 0).
+  let zero_outer : Writer = { bytes: [], }
+  zero_outer.index_field(90, 2UL)
+  zero_outer.vector(Integer, [Signed(1L)])
+  let zero_outer_r : Reader = {
+    bytes: Bytes::from_array(zero_outer.bytes),
+    position: 0,
+  }
+  let res_outer = Ok(zero_outer_r.vector(List(Integer), 0)) catch {
+    e => Err(e)
+  }
+  assert_true(res_outer is Err(Unsupported(_)))
+  let zero_child : Writer = { bytes: [], }
+  write_list_header(zero_child, [true], 0UL, [(0UL, 0UL)])
+  zero_child.index_field(90, 2UL)
+  zero_child.vector(Integer, [Signed(1L)])
+  zero_child.field(end_object)
+  let zero_child_r : Reader = {
+    bytes: Bytes::from_array(zero_child.bytes),
+    position: 0,
+  }
+  let res_child = Ok(zero_child_r.vector(List(Integer), 1)) catch {
+    e => Err(e)
+  }
+  assert_true(res_child is Err(Unsupported(_)))
+}
+
+///|
+test "nested LogicalType and Vector error handling (bounds, overflow, wrong counts, null map keys, empty struct)" {
+  // Out-of-range offset, length, and UInt64 offset+length overflow on valid LIST rows.
+  let bad_ranges : Array[(UInt64, UInt64, UInt64)] = [
+    (2UL, 0UL, 3UL),
+    (2UL, 2UL, 1UL),
+    (2UL, 0xffffffffffffffffUL, 2UL),
+    (1UL, 0xffffffffffffffffUL, 1UL),
+  ]
+  for item in bad_ranges {
+    let w : Writer = { bytes: [], }
+    write_list_header(w, [true], item.0, [(item.1, item.2)])
+    w.vector(Integer, Array::make(item.0.to_int(), Value::Signed(1L)))
+    w.field(end_object)
+    let r : Reader = { bytes: Bytes::from_array(w.bytes), position: 0, }
+    let res = Ok(r.vector(List(Integer), 1)) catch { e => Err(e) }
+    assert_true(res is Err(Malformed(_)))
+  }
+  // Sentinel out-of-range offset/length on invalid (NULL) LIST/MAP row is ignored on read.
+  let sentinel_w : Writer = { bytes: [], }
+  write_list_header(sentinel_w, [false], 0UL, [(999UL, 888UL)])
+  sentinel_w.vector(Integer, [])
+  sentinel_w.field(end_object)
+  let sentinel_r : Reader = {
+    bytes: Bytes::from_array(sentinel_w.bytes),
+    position: 0,
+  }
+  @debug.assert_eq(sentinel_r.vector(List(Integer), 1), [Null])
+  // Encoder emits (0, 0) for invalid/null LIST rows.
+  let encoded_null_list = encode(
+    single_column_message(List(Integer), [Null, List([Signed(5L)])]),
+  )
+  @debug.assert_eq(
+    decode(encoded_null_list),
+    single_column_message(List(Integer), [Null, List([Signed(5L)])]),
+  )
+  // Wrong LIST entry count (< count and > count).
+  for bad_entries in [[], [(0UL, 0UL), (0UL, 0UL)]] {
+    let w : Writer = { bytes: [], }
+    write_list_header(w, [true], 0UL, bad_entries)
+    w.vector(Integer, [])
+    w.field(end_object)
+    let r : Reader = { bytes: Bytes::from_array(w.bytes), position: 0, }
+    let res = Ok(r.vector(List(Integer), 1)) catch { e => Err(e) }
+    assert_true(res is Err(Malformed(_)))
+  }
+  // Wrong STRUCT child vector count.
+  let wrong_struct_cnt : Writer = { bytes: [], }
+  write_validity(wrong_struct_cnt, [true])
+  wrong_struct_cnt.index_field(103, 1UL)
+  wrong_struct_cnt.vector(Integer, [Signed(1L)])
+  wrong_struct_cnt.field(end_object)
+  let r_sc : Reader = {
+    bytes: Bytes::from_array(wrong_struct_cnt.bytes),
+    position: 0,
+  }
+  let res_sc = Ok(r_sc.vector(Struct([("a", Integer), ("b", Varchar)]), 1)) catch {
+    e => Err(e)
+  }
+  assert_true(res_sc is Err(Malformed(_)))
+  // Wrong MAP child LogicalType schemas.
+  let bad_map_children : Array[Type] = [
+    Integer,
+    Struct([("k", Integer), ("v", Integer)]),
+    Struct([("key", Integer)]),
+    Struct([("value", Integer), ("key", Integer)]),
+    Struct([("key", Integer), ("value", Integer), ("extra", Integer)]),
+  ]
+  for child in bad_map_children {
+    let w : Writer = { bytes: [], }
+    w.index_field(100, 102UL)
+    w.field(101)
+    w.fixed(1UL, 1)
+    w.index_field(100, 4UL)
+    w.field(200)
+    w.logical_type(child)
+    w.field(end_object)
+    w.field(end_object)
+    expect_logical_type_error(Bytes::from_array(w.bytes), "Malformed", "MAP")
+  }
+  // Null MAP entry (child Struct row is Null) on a valid map row -> Malformed.
+  let null_map_entry : Writer = { bytes: [], }
+  write_list_header(null_map_entry, [true], 1UL, [(0UL, 1UL)])
+  null_map_entry.vector(Struct([("key", Integer), ("value", Integer)]), [Null])
+  null_map_entry.field(end_object)
+  let r_nme : Reader = {
+    bytes: Bytes::from_array(null_map_entry.bytes),
+    position: 0,
+  }
+  let res_nme = Ok(r_nme.vector(Map(Integer, Integer), 1)) catch { e => Err(e) }
+  assert_true(res_nme is Err(Malformed(_)))
+  // Null MAP key on a valid map row -> Malformed on both read and write.
+  let null_map_key : Writer = { bytes: [], }
+  write_list_header(null_map_key, [true], 1UL, [(0UL, 1UL)])
+  null_map_key.vector(Struct([("key", Integer), ("value", Integer)]), [
+    Struct([Null, Signed(1L)]),
+  ])
+  null_map_key.field(end_object)
+  let r_nmk : Reader = {
+    bytes: Bytes::from_array(null_map_key.bytes),
+    position: 0,
+  }
+  let res_nmk = Ok(r_nmk.vector(Map(Integer, Integer), 1)) catch { e => Err(e) }
+  assert_true(res_nmk is Err(Malformed(_)))
+  expect_encode_malformed(
+    single_column_message(Map(Integer, Integer), [Map([(Null, Signed(1L))])]),
+  )
+  // Empty STRUCT (0 fields, omitted field 200 and field 200 = 0) and > max_columns STRUCT fields.
+  let empty_struct_omitted : Writer = { bytes: [], }
+  empty_struct_omitted.index_field(100, 100UL)
+  empty_struct_omitted.field(101)
+  empty_struct_omitted.fixed(1UL, 1)
+  empty_struct_omitted.index_field(100, 5UL)
+  empty_struct_omitted.field(end_object)
+  empty_struct_omitted.field(end_object)
+  expect_logical_type_error(
+    Bytes::from_array(empty_struct_omitted.bytes),
+    "Malformed",
+    "STRUCT",
+  )
+  let empty_struct_zero : Writer = { bytes: [], }
+  empty_struct_zero.index_field(100, 100UL)
+  empty_struct_zero.field(101)
+  empty_struct_zero.fixed(1UL, 1)
+  empty_struct_zero.index_field(100, 5UL)
+  empty_struct_zero.index_field(200, 0UL)
+  empty_struct_zero.field(end_object)
+  empty_struct_zero.field(end_object)
+  expect_logical_type_error(
+    Bytes::from_array(empty_struct_zero.bytes),
+    "Malformed",
+    "STRUCT",
+  )
+  expect_encode_malformed(single_column_message(Struct([]), []))
+  let too_many_fields : Array[(String, Type)] = Array::makei(257, i => {
+    ("f\{i}", Integer)
+  })
+  let res_257 = Ok(encode(single_column_message(Struct(too_many_fields), []))) catch {
+    e => Err(e)
+  }
+  assert_true(res_257 is Err(Limit(_)))
+  // Mismatched STRUCT value count / variant and nested invalid Decimal on write.
+  expect_encode_malformed(
+    single_column_message(Struct([("a", Integer), ("b", Varchar)]), [
+      Struct([Signed(1L)]),
+    ]),
+  )
+  expect_encode_malformed(
+    single_column_message(Struct([("a", Integer)]), [List([])]),
+  )
+  expect_encode_malformed(single_column_message(List(Decimal(40, 0)), []))
+  // Alias and extension_info on STRUCT/LIST are Unsupported.
+  let struct_alias : Writer = { bytes: [], }
+  struct_alias.index_field(100, 100UL)
+  struct_alias.field(101)
+  struct_alias.fixed(1UL, 1)
+  struct_alias.index_field(100, 5UL)
+  struct_alias.text_field(101, "point")
+  struct_alias.index_field(200, 1UL)
+  struct_alias.field(0)
+  struct_alias.blob(b"x"[:])
+  struct_alias.field(1)
+  struct_alias.logical_type(Integer)
+  struct_alias.field(end_object)
+  struct_alias.field(end_object)
+  struct_alias.field(end_object)
+  expect_logical_type_error(
+    Bytes::from_array(struct_alias.bytes),
+    "Unsupported",
+    "alias",
+  )
+  let list_ext : Writer = { bytes: [], }
+  list_ext.index_field(100, 101UL)
+  list_ext.field(101)
+  list_ext.fixed(1UL, 1)
+  list_ext.index_field(100, 4UL)
+  list_ext.field(103)
+  list_ext.fixed(1UL, 1)
+  list_ext.field(200)
+  list_ext.logical_type(Integer)
+  list_ext.field(end_object)
+  list_ext.field(end_object)
+  expect_logical_type_error(
+    Bytes::from_array(list_ext.bytes),
+    "Unsupported",
+    "extension_info",
+  )
+}
+
+///|
+test "max_nesting_depth = 16 and shared cell budget enforcement" {
+  // Depth 16 succeeds; depth 17 raises Limit on both encode and decode.
+  let mut t16 : Type = Integer
+  let mut v16 : Value = Signed(42L)
+  for _ in 0..<16 {
+    t16 = List(t16)
+    v16 = List([v16])
+  }
+  round_trip_message(single_column_message(t16, [v16]))
+  let t17 : Type = List(t16)
+  let v17 : Value = List([v16])
+  let res_w17 = Ok(encode(single_column_message(t17, [v17]))) catch {
+    e => Err(e)
+  }
+  assert_true(res_w17 is Err(Limit(_)))
+  // Hand-crafted depth-17 LogicalType wire payload raises Limit on decode.
+  let raw_t17 : Writer = { bytes: [], }
+  for _ in 0..<17 {
+    raw_t17.index_field(100, 101UL)
+    raw_t17.field(101)
+    raw_t17.fixed(1UL, 1)
+    raw_t17.index_field(100, 4UL)
+    raw_t17.field(200)
+  }
+  raw_t17.index_field(100, 13UL)
+  raw_t17.field(end_object)
+  for _ in 0..<17 {
+    raw_t17.field(end_object)
+    raw_t17.field(end_object)
+  }
+  let r_t17 : Reader = { bytes: Bytes::from_array(raw_t17.bytes), position: 0, }
+  let res_r17 = Ok(r_t17.logical_type()) catch { e => Err(e) }
+  assert_true(res_r17 is Err(Limit(_)))
+  // MAP^8 (wire depth 16) round-trips; MAP^9 (wire depth 18 > 16) raises Limit.
+  let mut m8 : Type = Integer
+  let mut mv8 : Value = Signed(1L)
+  for _ in 0..<8 {
+    m8 = Map(Integer, m8)
+    mv8 = Map([(Signed(1L), mv8)])
+  }
+  round_trip_message(single_column_message(m8, [mv8]))
+  let m9 : Type = Map(Integer, m8)
+  let mv9 : Value = Map([(Signed(1L), mv8)])
+  let res_m9 = Ok(encode(single_column_message(m9, [mv9]))) catch {
+    e => Err(e)
+  }
+  assert_true(res_m9 is Err(Limit(_)))
+  // Shared cell budget: List(Integer) rows=4, list_size=6 (total 10 <= 10) vs list_size=7 (11 > 10).
+  let ok_bytes = {
+    let w : Writer = { bytes: [], }
+    w.chunk([List(Integer)], {
+      rows: 4,
+      columns: [
+        [
+          List([Signed(1L), Signed(2L)]),
+          List([Signed(3L), Signed(4L)]),
+          List([Signed(5L), Signed(6L)]),
+          List([]),
+        ],
+      ],
+    })
+    Bytes::from_array(w.bytes)
+  }
+  let ok_r : Reader = { bytes: ok_bytes, position: 0, }
+  ignore(ok_r.chunk(None, 10))
+  expect_chunk_limit(ok_bytes, 9)
+  // STRUCT with 2 fields, rows=4 -> 4 + 4 + 4 = 12 > 10.
+  let st_bytes = {
+    let w : Writer = { bytes: [], }
+    w.chunk([Struct([("a", Integer), ("b", Integer)])], {
+      rows: 4,
+      columns: [Array::make(4, Value::Struct([Signed(1L), Signed(2L)]))],
+    })
+    Bytes::from_array(w.bytes)
+  }
+  expect_chunk_limit(st_bytes, 10)
+  // Outer CONSTANT_VECTOR STRUCT with 2 fields, rows=4 -> 12 > 10.
+  let const_st_bytes = {
+    let w : Writer = { bytes: [], }
+    w.index_field(100, 4UL)
+    w.index_field(101, 1UL)
+    w.logical_type(Struct([("a", Integer), ("b", Integer)]))
+    w.index_field(102, 1UL)
+    w.index_field(90, 2UL)
+    w.vector(Struct([("a", Integer), ("b", Integer)]), [
+      Struct([Signed(1L), Signed(2L)]),
+    ])
+    w.field(end_object)
+    Bytes::from_array(w.bytes)
+  }
+  expect_chunk_limit(const_st_bytes, 10)
+  // Nested CONSTANT_VECTOR amplification bomb (rows=2048, encoding=2, list_size=2048, child encoding=2).
+  let bomb_bytes = {
+    let w : Writer = { bytes: [], }
+    w.index_field(100, 2048UL)
+    w.index_field(101, 1UL)
+    w.logical_type(List(List(Integer)))
+    w.index_field(102, 1UL)
+    write_list_header(w, [true], 2048UL, [(0UL, 2048UL)], encoding=2UL)
+    write_list_header(w, [true], 1UL, [(0UL, 1UL)], encoding=2UL)
+    w.vector(Integer, [Signed(1L)])
+    w.field(end_object)
+    w.field(end_object)
+    w.field(end_object)
+    Bytes::from_array(w.bytes)
+  }
+  expect_chunk_limit(bomb_bytes, max_cells)
+  // list_size > max_cells raises Limit.
+  let huge_list_size : Writer = { bytes: [], }
+  write_list_header(huge_list_size, [true], (max_cells + 1).to_uint64(), [
+    (0UL, 0UL),
+  ])
+  let r_hls : Reader = {
+    bytes: Bytes::from_array(huge_list_size.bytes),
+    position: 0,
+  }
+  let res_hls = Ok(r_hls.vector(List(Integer), 1)) catch { e => Err(e) }
+  assert_true(res_hls is Err(Limit(_)))
+  // Writer::chunk rejects total cells > max_cells.
+  let giant_list = Value::List(Array::make(max_cells, Value::Signed(1L)))
+  let res_giant = Ok(encode(single_column_message(List(Integer), [giant_list]))) catch {
+    e => Err(e)
+  }
+  assert_true(res_giant is Err(Limit(_)))
+  // Overlapping LIST entries (rows=2048, list_size=2000, all entries=(0,2000)) must hit cell budget Limit.
+  let overlap_bytes = {
+    let w : Writer = { bytes: [], }
+    w.index_field(100, 2048UL)
+    w.index_field(101, 1UL)
+    w.logical_type(List(Integer))
+    w.index_field(102, 1UL)
+    write_list_header(
+      w,
+      Array::make(2048, true),
+      2000UL,
+      Array::make(2048, (0UL, 2000UL)),
+    )
+    w.vector(Integer, Array::make(2000, Value::Signed(1L)))
+    w.field(end_object)
+    w.field(end_object)
+    Bytes::from_array(w.bytes)
+  }
+  expect_chunk_limit(overlap_bytes, max_cells)
+  // Aliased nested LIST(LIST(INTEGER)): 2048 entries pointing to one inner slice of length 2048 -> Limit.
+  let alias_nested_bytes = {
+    let w : Writer = { bytes: [], }
+    w.index_field(100, 2048UL)
+    w.index_field(101, 1UL)
+    w.logical_type(List(List(Integer)))
+    w.index_field(102, 1UL)
+    write_list_header(
+      w,
+      Array::make(2048, true),
+      1UL,
+      Array::make(2048, (0UL, 1UL)),
+    )
+    write_list_header(w, [true], 2048UL, [(0UL, 2048UL)])
+    w.vector(Integer, Array::make(2048, Value::Signed(7L)))
+    w.field(end_object)
+    w.field(end_object)
+    w.field(end_object)
+    Bytes::from_array(w.bytes)
+  }
+  expect_chunk_limit(alias_nested_bytes, max_cells)
+  // Aliased depth-16 List^16 DAG (rows=16, list_size=16, all entries (0, 16)) must fail fast via next_scale.
+  let mut t16_dag : Type = Integer
+  for _ in 0..<16 {
+    t16_dag = List(t16_dag)
+  }
+  let dag_bytes = {
+    let w : Writer = { bytes: [], }
+    w.index_field(100, 16UL)
+    w.index_field(101, 1UL)
+    w.logical_type(t16_dag)
+    w.index_field(102, 1UL)
+    for _ in 0..<16 {
+      write_list_header(
+        w,
+        Array::make(16, true),
+        16UL,
+        Array::make(16, (0UL, 16UL)),
+      )
+    }
+    w.vector(Integer, Array::make(16, Value::Signed(3L)))
+    for _ in 0..<16 {
+      w.field(end_object)
+    }
+    w.field(end_object)
+    Bytes::from_array(w.bytes)
+  }
+  expect_chunk_limit(dag_bytes, max_cells)
+  // Multi-chunk Prepared & Fetched messages must share the nested cell budget across chunks.
+  let big_list_chunk = Chunk::{
+    rows: 1,
+    columns: [[List(Array::make(270000, Value::Signed(1L)))]],
+  }
+  let w_one_const_chunk = () => {
+    let w : Writer = { bytes: [], }
+    w.index_field(100, 2048UL)
+    w.index_field(101, 1UL)
+    w.logical_type(List(Integer))
+    w.index_field(102, 1UL)
+    write_list_header(w, [true], 200UL, [(0UL, 200UL)], encoding=2UL)
+    w.vector(Integer, Array::make(200, Value::Signed(1L)))
+    w.field(end_object)
+    w.field(end_object)
+    w.bytes
+  }
+  let const_chunk_bytes = w_one_const_chunk()
+  let prep_multi = {
+    let w : Writer = { bytes: [], }
+    w.index_field(1, 4UL)
+    w.text_field(2, "c1")
+    w.index_field(3, unset_index)
+    w.field(end_object)
+    w.index_field(1, 1UL)
+    w.logical_type(List(Integer))
+    w.index_field(2, 1UL)
+    w.blob(b"xs"[:])
+    w.index_field(4, 2UL)
+    for _ in 0..<2 {
+      w.fixed(1UL, 1)
+      w.field(300)
+      for b in const_chunk_bytes {
+        w.bytes.push(b)
+      }
+      w.field(end_object)
+    }
+    w.query_id(5, { upper: 0L, lower: 1UL, })
+    w.field(end_object)
+    Bytes::from_array(w.bytes)
+  }
+  let res_prep_multi = Ok(decode(prep_multi)) catch { e => Err(e) }
+  assert_true(res_prep_multi is Err(Limit(_)))
+  let fetch_multi = {
+    let w : Writer = { bytes: [], }
+    w.index_field(1, 8UL)
+    w.text_field(2, "c1")
+    w.index_field(3, unset_index)
+    w.field(end_object)
+    w.index_field(1, 2UL)
+    w.index_field(2, 2UL)
+    w.index_field(3, 1UL)
+    w.field(end_object)
+    for _ in 0..<2 {
+      for b in const_chunk_bytes {
+        w.bytes.push(b)
+      }
+    }
+    Bytes::from_array(w.bytes)
+  }
+  let res_fetch_multi = Ok(decode(fetch_multi)) catch { e => Err(e) }
+  assert_true(res_fetch_multi is Err(Limit(_)))
+  let res_enc_multi = Ok(
+    encode({
+      connection: "c1",
+      query: None,
+      body: Fetched({
+        types: [List(Integer)],
+        chunks: [big_list_chunk, big_list_chunk],
+        index: Some(1UL),
+        total: Some(1UL),
+      }),
+    }),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(res_enc_multi is Err(Limit(_)))
 }
