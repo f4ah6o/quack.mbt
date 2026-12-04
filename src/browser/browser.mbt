@@ -172,11 +172,27 @@ fn quote_escaped(text : String) -> String {
 }
 
 ///|
-fn format_nested_text(text : String) -> String {
-  if text == "" {
-    return "''"
+fn is_ascii_whitespace(ch : Char) -> Bool {
+  match ch {
+    ' ' | '\t' | '\n' | '\r' | '\u{b}' | '\u{c}' => true
+    _ => false
   }
-  for ch in text {
+}
+
+///|
+fn format_nested_text(text : String) -> String {
+  if text == "" || text.to_lower() == "null" {
+    return quote_escaped(text)
+  }
+  let chars = text.to_array()
+  if !chars.is_empty() &&
+    (
+      is_ascii_whitespace(chars[0]) ||
+      is_ascii_whitespace(chars[chars.length() - 1])
+    ) {
+    return quote_escaped(text)
+  }
+  for ch in chars {
     match ch {
       ','
       | '\''
@@ -191,7 +207,10 @@ fn format_nested_text(text : String) -> String {
       | '='
       | '\\'
       | '\n'
-      | '\t' => return quote_escaped(text)
+      | '\t'
+      | '\r'
+      | '\u{b}'
+      | '\u{c}' => return quote_escaped(text)
       _ => ()
     }
   }
@@ -212,7 +231,8 @@ fn format_nested(typ : @codec.Type, value : @codec.Value) -> String {
     (_, Decimal(upper, lower)) => format_decimal(upper, lower, 0)
     (_, Text(value)) => format_nested_text(value)
     (_, Binary(value)) => value.to_string()
-    (_, Interval(months, days, micros)) => format_interval(months, days, micros)
+    (_, Interval(months, days, micros)) =>
+      format_nested_text(format_interval(months, days, micros))
     (_, List(items)) => {
       let inner = match typ {
         List(inner) => inner

@@ -1386,4 +1386,148 @@ test "max_nesting_depth = 16 and shared cell budget enforcement" {
     e => Err(e)
   }
   assert_true(res_giant is Err(Limit(_)))
+  // Overlapping LIST entries (rows=2048, list_size=2000, all entries=(0,2000)) must hit cell budget Limit.
+  let overlap_bytes = {
+    let w : Writer = { bytes: [], }
+    w.index_field(100, 2048UL)
+    w.index_field(101, 1UL)
+    w.logical_type(List(Integer))
+    w.index_field(102, 1UL)
+    write_list_header(
+      w,
+      Array::make(2048, true),
+      2000UL,
+      Array::make(2048, (0UL, 2000UL)),
+    )
+    w.vector(Integer, Array::make(2000, Value::Signed(1L)))
+    w.field(end_object)
+    w.field(end_object)
+    Bytes::from_array(w.bytes)
+  }
+  expect_chunk_limit(overlap_bytes, max_cells)
+  // Aliased nested LIST(LIST(INTEGER)): 2048 entries pointing to one inner slice of length 2048 -> Limit.
+  let alias_nested_bytes = {
+    let w : Writer = { bytes: [], }
+    w.index_field(100, 2048UL)
+    w.index_field(101, 1UL)
+    w.logical_type(List(List(Integer)))
+    w.index_field(102, 1UL)
+    write_list_header(
+      w,
+      Array::make(2048, true),
+      1UL,
+      Array::make(2048, (0UL, 1UL)),
+    )
+    write_list_header(w, [true], 2048UL, [(0UL, 2048UL)])
+    w.vector(Integer, Array::make(2048, Value::Signed(7L)))
+    w.field(end_object)
+    w.field(end_object)
+    w.field(end_object)
+    Bytes::from_array(w.bytes)
+  }
+  expect_chunk_limit(alias_nested_bytes, max_cells)
+  // Aliased depth-16 List^16 DAG (rows=16, list_size=16, all entries (0, 16)) must fail fast via next_scale.
+  let mut t16_dag : Type = Integer
+  for _ in 0..<16 {
+    t16_dag = List(t16_dag)
+  }
+  let dag_bytes = {
+    let w : Writer = { bytes: [], }
+    w.index_field(100, 16UL)
+    w.index_field(101, 1UL)
+    w.logical_type(t16_dag)
+    w.index_field(102, 1UL)
+    for _ in 0..<16 {
+      write_list_header(
+        w,
+        Array::make(16, true),
+        16UL,
+        Array::make(16, (0UL, 16UL)),
+      )
+    }
+    w.vector(Integer, Array::make(16, Value::Signed(3L)))
+    for _ in 0..<16 {
+      w.field(end_object)
+    }
+    w.field(end_object)
+    Bytes::from_array(w.bytes)
+  }
+  expect_chunk_limit(dag_bytes, max_cells)
+  // Multi-chunk Prepared & Fetched messages must share the nested cell budget across chunks.
+  let big_list_chunk = Chunk::{
+    rows: 1,
+    columns: [[List(Array::make(270000, Value::Signed(1L)))]],
+  }
+  let w_one_const_chunk = () => {
+    let w : Writer = { bytes: [], }
+    w.index_field(100, 2048UL)
+    w.index_field(101, 1UL)
+    w.logical_type(List(Integer))
+    w.index_field(102, 1UL)
+    write_list_header(w, [true], 200UL, [(0UL, 200UL)], encoding=2UL)
+    w.vector(Integer, Array::make(200, Value::Signed(1L)))
+    w.field(end_object)
+    w.field(end_object)
+    w.bytes
+  }
+  let const_chunk_bytes = w_one_const_chunk()
+  let prep_multi = {
+    let w : Writer = { bytes: [], }
+    w.index_field(1, 4UL)
+    w.text_field(2, "c1")
+    w.index_field(3, unset_index)
+    w.field(end_object)
+    w.index_field(1, 1UL)
+    w.logical_type(List(Integer))
+    w.index_field(2, 1UL)
+    w.blob(b"xs"[:])
+    w.index_field(4, 2UL)
+    for _ in 0..<2 {
+      w.fixed(1UL, 1)
+      w.field(300)
+      for b in const_chunk_bytes {
+        w.bytes.push(b)
+      }
+      w.field(end_object)
+    }
+    w.query_id(5, { upper: 0L, lower: 1UL, })
+    w.field(end_object)
+    Bytes::from_array(w.bytes)
+  }
+  let res_prep_multi = Ok(decode(prep_multi)) catch { e => Err(e) }
+  assert_true(res_prep_multi is Err(Limit(_)))
+  let fetch_multi = {
+    let w : Writer = { bytes: [], }
+    w.index_field(1, 8UL)
+    w.text_field(2, "c1")
+    w.index_field(3, unset_index)
+    w.field(end_object)
+    w.index_field(1, 2UL)
+    w.index_field(2, 2UL)
+    w.index_field(3, 1UL)
+    w.field(end_object)
+    for _ in 0..<2 {
+      for b in const_chunk_bytes {
+        w.bytes.push(b)
+      }
+    }
+    Bytes::from_array(w.bytes)
+  }
+  let res_fetch_multi = Ok(decode(fetch_multi)) catch { e => Err(e) }
+  assert_true(res_fetch_multi is Err(Limit(_)))
+  let res_enc_multi = Ok(
+    encode({
+      connection: "c1",
+      query: None,
+      body: Fetched({
+        types: [List(Integer)],
+        chunks: [big_list_chunk, big_list_chunk],
+        index: Some(1UL),
+        total: Some(1UL),
+      }),
+    }),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(res_enc_multi is Err(Limit(_)))
 }

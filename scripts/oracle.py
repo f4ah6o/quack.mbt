@@ -2796,6 +2796,13 @@ def _refusal_type_payloads(qid: qw.QueryId, conn_id: str) -> list[tuple[str, byt
     enum_body.text("b")
     raw_enum = qw.encode_raw_logical_type(qw.TYPE_ENUM, info_type=qw.TYPE_INFO_ENUM, info_body=bytes(enum_body.buf))
 
+    # VARIANT (109) with STRUCT_TYPE_INFO (5)
+    raw_variant = qw.encode_raw_logical_type(
+        qw.TYPE_VARIANT,
+        info_type=qw.TYPE_INFO_STRUCT,
+        info_body=_encode_raw_struct_fields([("keys", raw_str), ("values", raw_int)]),
+    )
+
     # Empty STRUCT (0 fields)
     empty_struct_body = qw.BinaryWriter()
     empty_struct_body.index_field(200, 0)
@@ -2849,10 +2856,19 @@ def _refusal_type_payloads(qid: qw.QueryId, conn_id: str) -> list[tuple[str, byt
     ext_w.end_object()
     raw_struct_ext = bytes(ext_w.buf)
 
-    # Nesting depth > 16 (18 nested LISTs)
+    # Nesting depth > 16 (18 nested LISTs, plus Map^9 at wire depth 18)
     deep_raw = raw_int
     for _ in range(18):
         deep_raw = _encode_raw_list_type(deep_raw)
+
+    raw_map9 = raw_int
+    for _ in range(9):
+        raw_map_child = qw.encode_raw_logical_type(
+            qw.TYPE_STRUCT,
+            info_type=qw.TYPE_INFO_STRUCT,
+            info_body=_encode_raw_struct_fields([("key", raw_int), ("value", raw_map9)]),
+        )
+        raw_map9 = _encode_raw_list_type(raw_map_child, type_id=qw.TYPE_MAP)
 
     def raw_dec(w: int, s: int, info_type: int = qw.TYPE_INFO_DECIMAL) -> bytes:
         bw = qw.BinaryWriter()
@@ -2874,6 +2890,7 @@ def _refusal_type_payloads(qid: qw.QueryId, conn_id: str) -> list[tuple[str, byt
         ("array_type_info_108", raw_array, ("ARRAY_TYPE_INFO", "108", "Unsupported")),
         ("union_type_info_107", raw_union, ("107", "STRUCT_TYPE_INFO", "Unsupported")),
         ("enum_type_info_6", raw_enum, ("ENUM_TYPE_INFO", "104", "Unsupported")),
+        ("variant_type_info_109", raw_variant, ("109", "STRUCT_TYPE_INFO", "Unsupported")),
         ("empty_struct", raw_empty_struct, ("empty STRUCT", "Malformed", "Unsupported")),
         ("bad_map_child_fields", raw_bad_map_child, ("MAP child", "key", "Malformed", "Unsupported")),
         ("list_wrong_info_5", raw_list_wrong_info, ("STRUCT_TYPE_INFO", "LIST", "Malformed", "Unsupported")),
@@ -2882,6 +2899,7 @@ def _refusal_type_payloads(qid: qw.QueryId, conn_id: str) -> list[tuple[str, byt
         ("list_type_alias", raw_list_alias, ("type_alias", "alias", "Unsupported")),
         ("struct_extension_info", raw_struct_ext, ("extension_info", "Unsupported")),
         ("depth_exceeds_16", deep_raw, ("nesting depth", "depth", "Limit", "Malformed", "Unsupported")),
+        ("map_depth_exceeds_16", raw_map9, ("nesting depth", "depth", "Limit", "Malformed", "Unsupported")),
         ("decimal_width_0", raw_dec(0, 0), ("DECIMAL(0, 0)", "invalid DECIMAL", "Malformed", "Unsupported")),
         ("decimal_width_39", raw_dec(39, 0), ("DECIMAL(39, 0)", "invalid DECIMAL", "Malformed", "Unsupported")),
         ("decimal_scale_gt_width", raw_dec(4, 5), ("DECIMAL(4, 5)", "invalid DECIMAL", "Malformed", "Unsupported")),
@@ -2963,6 +2981,78 @@ def _refusal_chunk_payloads(qid: qw.QueryId, conn_id: str) -> list[tuple[str, by
         w.vector(qw.StructType((("key", qw.TYPE_VARCHAR), ("value", qw.TYPE_INTEGER))), [None])
         w.end_object()
 
+    def encode_overlapping_list_dos() -> bytes:
+        w = qw.BinaryWriter()
+        w.index_field(1, qw.MSG_PREPARE_RESPONSE)
+        w.text_field(2, conn_id)
+        w.index_field(3, qw.UNSET_INDEX)
+        w.end_object()
+        w.index_field(1, 1)
+        w.buf.extend(raw_list_int)
+        w.index_field(2, 1)
+        w.text("xs")
+        w.index_field(4, 1)
+        w.bool(True)
+        w.field(300)
+        w.index_field(100, 2048)
+        w.index_field(101, 1)
+        w.buf.extend(raw_list_int)
+        w.index_field(102, 1)
+        w.field(100)
+        w.bool(False)
+        w.index_field(104, 2000)
+        w.index_field(105, 2048)
+        for _ in range(2048):
+            w.index_field(100, 0)
+            w.index_field(101, 2000)
+            w.end_object()
+        w.field(106)
+        w.vector(qw.TYPE_INTEGER, [1] * 2000)
+        w.end_object()
+        w.end_object()
+        w.end_object()
+        w.query_id(5, qid)
+        w.end_object()
+        return bytes(w.buf)
+
+    def encode_multichunk_const_budget() -> bytes:
+        def write_const_chunk(w: qw.BinaryWriter) -> None:
+            w.index_field(100, 2048)
+            w.index_field(101, 1)
+            w.buf.extend(raw_list_int)
+            w.index_field(102, 1)
+            w.index_field(90, 2)
+            w.field(100)
+            w.bool(False)
+            w.index_field(104, 200)
+            w.index_field(105, 1)
+            w.index_field(100, 0)
+            w.index_field(101, 200)
+            w.end_object()
+            w.field(106)
+            w.vector(qw.TYPE_INTEGER, [1] * 200)
+            w.end_object()
+            w.end_object()
+
+        w = qw.BinaryWriter()
+        w.index_field(1, qw.MSG_PREPARE_RESPONSE)
+        w.text_field(2, conn_id)
+        w.index_field(3, qw.UNSET_INDEX)
+        w.end_object()
+        w.index_field(1, 1)
+        w.buf.extend(raw_list_int)
+        w.index_field(2, 1)
+        w.text("xs")
+        w.index_field(4, 2)
+        for _ in range(2):
+            w.bool(True)
+            w.field(300)
+            write_const_chunk(w)
+            w.end_object()
+        w.query_id(5, qid)
+        w.end_object()
+        return bytes(w.buf)
+
     return [
         (
             "sqlnull_missing_mask",
@@ -2997,6 +3087,16 @@ def _refusal_chunk_payloads(qid: qw.QueryId, conn_id: str) -> list[tuple[str, by
             "map_null_entry",
             _encode_prepared_single_chunk(raw_map_si, "m", qid, conn_id, write_bad_map_null_entry),
             ("MAP entry", "NULL", "Malformed"),
+        ),
+        (
+            "list_overlapping_slice_budget",
+            encode_overlapping_list_dos(),
+            ("cell budget", "Limit"),
+        ),
+        (
+            "multichunk_nested_budget",
+            encode_multichunk_const_budget(),
+            ("cell budget", "Limit"),
         ),
     ]
 
