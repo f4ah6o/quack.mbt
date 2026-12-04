@@ -722,8 +722,10 @@ fn Reader::read_dictionary(
     let w = dict_weights_64[j]
     if w == 0L {
       unref += 1
+      dict_weights[j] = 1
+    } else {
+      dict_weights[j] = w.to_int()
     }
-    dict_weights[j] = w.to_int()
   }
   if unref > remaining.val {
     raise Limit("result exceeds cell budget")
@@ -858,7 +860,7 @@ fn Reader::read_flat_payload(
           if cur > cap {
             raise Limit("result exceeds cell budget")
           }
-          weights[j] = cur.to_int()
+          weights[j] = if cur > 0L { cur.to_int() } else { 1 }
         }
         weights
       }
