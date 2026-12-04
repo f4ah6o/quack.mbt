@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import struct
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Any
 
 MEDIA_TYPE = "application/vnd.duckdb"
@@ -48,49 +49,199 @@ MESSAGE_NAMES = {
     MSG_ERROR_RESPONSE: "ERROR_RESPONSE",
 }
 
+TYPE_SQLNULL = 1
+TYPE_BOOLEAN = 10
+TYPE_TINYINT = 11
+TYPE_SMALLINT = 12
+TYPE_INTEGER = 13
+TYPE_BIGINT = 14
+TYPE_DATE = 15
+TYPE_TIME = 16
+TYPE_TIMESTAMP = 19
+TYPE_DECIMAL = 21
+TYPE_FLOAT = 22
+TYPE_DOUBLE = 23
+TYPE_VARCHAR = 25
+TYPE_BLOB = 26
+TYPE_INTERVAL = 27
+TYPE_UTINYINT = 28
+TYPE_USMALLINT = 29
+TYPE_UINTEGER = 30
+TYPE_UBIGINT = 31
+
+TYPE_INFO_INVALID = 0
+TYPE_INFO_GENERIC = 1
+TYPE_INFO_DECIMAL = 2
+TYPE_INFO_STRING = 3
+TYPE_INFO_LIST = 4
+TYPE_INFO_STRUCT = 5
+TYPE_INFO_ENUM = 6
+TYPE_INFO_UNBOUND = 7
+TYPE_INFO_LEGACY_AGGREGATE_STATE = 8
+TYPE_INFO_ARRAY = 9
+TYPE_INFO_ANY = 10
+TYPE_INFO_INTEGER_LITERAL = 11
+TYPE_INFO_TEMPLATE = 12
+TYPE_INFO_GEO = 13
+
+TYPE_INFO_NAMES = {
+    TYPE_INFO_INVALID: "INVALID_TYPE_INFO",
+    TYPE_INFO_GENERIC: "GENERIC_TYPE_INFO",
+    TYPE_INFO_DECIMAL: "DECIMAL_TYPE_INFO",
+    TYPE_INFO_STRING: "STRING_TYPE_INFO",
+    TYPE_INFO_LIST: "LIST_TYPE_INFO",
+    TYPE_INFO_STRUCT: "STRUCT_TYPE_INFO",
+    TYPE_INFO_ENUM: "ENUM_TYPE_INFO",
+    TYPE_INFO_UNBOUND: "UNBOUND_TYPE_INFO",
+    TYPE_INFO_LEGACY_AGGREGATE_STATE: "LEGACY_AGGREGATE_STATE_TYPE_INFO",
+    TYPE_INFO_ARRAY: "ARRAY_TYPE_INFO",
+    TYPE_INFO_ANY: "ANY_TYPE_INFO",
+    TYPE_INFO_INTEGER_LITERAL: "INTEGER_LITERAL_TYPE_INFO",
+    TYPE_INFO_TEMPLATE: "TEMPLATE_TYPE_INFO",
+    TYPE_INFO_GEO: "GEO_TYPE_INFO",
+}
+
 TYPE_NAMES = {
-    10: "Boolean",
-    11: "TinyInt",
-    12: "SmallInt",
-    13: "Integer",
-    14: "BigInt",
-    15: "Date",
-    16: "Time",
-    19: "Timestamp",
-    22: "Float",
-    23: "Double",
-    25: "Varchar",
-    26: "Blob",
-    28: "UTinyInt",
-    29: "USmallInt",
-    30: "UInteger",
-    31: "UBigInt",
+    TYPE_SQLNULL: "SQLNull",
+    TYPE_BOOLEAN: "Boolean",
+    TYPE_TINYINT: "TinyInt",
+    TYPE_SMALLINT: "SmallInt",
+    TYPE_INTEGER: "Integer",
+    TYPE_BIGINT: "BigInt",
+    TYPE_DATE: "Date",
+    TYPE_TIME: "Time",
+    TYPE_TIMESTAMP: "Timestamp",
+    TYPE_FLOAT: "Float",
+    TYPE_DOUBLE: "Double",
+    TYPE_VARCHAR: "Varchar",
+    TYPE_BLOB: "Blob",
+    TYPE_INTERVAL: "Interval",
+    TYPE_UTINYINT: "UTinyInt",
+    TYPE_USMALLINT: "USmallInt",
+    TYPE_UINTEGER: "UInteger",
+    TYPE_UBIGINT: "UBigInt",
 }
 
 TYPE_WIDTHS = {
-    10: 1,
-    11: 1,
-    28: 1,
-    12: 2,
-    29: 2,
-    13: 4,
-    30: 4,
-    15: 4,
-    22: 4,
-    14: 8,
-    31: 8,
-    16: 8,
-    19: 8,
-    23: 8,
-    25: 0,
-    26: 0,
+    TYPE_BOOLEAN: 1,
+    TYPE_TINYINT: 1,
+    TYPE_UTINYINT: 1,
+    TYPE_SMALLINT: 2,
+    TYPE_USMALLINT: 2,
+    TYPE_SQLNULL: 4,
+    TYPE_INTEGER: 4,
+    TYPE_UINTEGER: 4,
+    TYPE_DATE: 4,
+    TYPE_FLOAT: 4,
+    TYPE_BIGINT: 8,
+    TYPE_UBIGINT: 8,
+    TYPE_TIME: 8,
+    TYPE_TIMESTAMP: 8,
+    TYPE_DOUBLE: 8,
+    TYPE_INTERVAL: 16,
+    TYPE_VARCHAR: 0,
+    TYPE_BLOB: 0,
 }
-
-TYPE_INTEGER = 13
 
 
 class WireError(Exception):
     """Raised when Quack wire serialization/deserialization fails."""
+
+
+@dataclass(frozen=True)
+class DecimalType:
+    """Parameterized SQL DECIMAL(width, scale) logical type."""
+
+    width: int
+    scale: int
+
+    def __post_init__(self) -> None:
+        if not (1 <= self.width <= 38) or not (0 <= self.scale <= self.width):
+            raise WireError(f"invalid DECIMAL({self.width}, {self.scale})")
+
+
+LogicalType = int | DecimalType
+
+
+@dataclass(frozen=True)
+class IntervalValue:
+    """DuckDB INTERVAL value with independent months, days, and microseconds."""
+
+    months: int
+    days: int
+    micros: int
+
+    def __post_init__(self) -> None:
+        if not (-(1 << 31) <= self.months < (1 << 31)):
+            raise WireError(f"INTERVAL months out of int32 range: {self.months}")
+        if not (-(1 << 31) <= self.days < (1 << 31)):
+            raise WireError(f"INTERVAL days out of int32 range: {self.days}")
+        if not (-(1 << 63) <= self.micros < (1 << 63)):
+            raise WireError(f"INTERVAL micros out of int64 range: {self.micros}")
+
+
+def decimal_physical_width(width: int) -> int:
+    """Return physical byte width for DECIMAL(width, _)."""
+    if 1 <= width <= 4:
+        return 2
+    if 5 <= width <= 9:
+        return 4
+    if 10 <= width <= 18:
+        return 8
+    if 19 <= width <= 38:
+        return 16
+    raise WireError(f"invalid DECIMAL width {width}")
+
+
+def type_width(typ: LogicalType) -> int:
+    """Return fixed physical byte width for a LogicalType (0 for variable-width)."""
+    if isinstance(typ, DecimalType):
+        return decimal_physical_width(typ.width)
+    if typ not in TYPE_WIDTHS:
+        raise WireError(f"unsupported logical type {typ}")
+    return TYPE_WIDTHS[typ]
+
+
+def type_name(typ: LogicalType) -> str:
+    """Return canonical type name for diagnostics and traces."""
+    if isinstance(typ, DecimalType):
+        return f"DECIMAL({typ.width},{typ.scale})"
+    return TYPE_NAMES.get(typ, f"UNKNOWN({typ})")
+
+
+def decimal_to_unscaled(value: str | int | Decimal, width: int, scale: int) -> int:
+    """Convert an exact decimal literal/integer into an unscaled integer for DECIMAL(width, scale)."""
+    DecimalType(width, scale)
+    if isinstance(value, bool):
+        raise WireError("bool cannot be converted to DECIMAL")
+    if isinstance(value, int):
+        unscaled = value * (10**scale)
+    else:
+        dec = value if isinstance(value, Decimal) else Decimal(value)
+        if not dec.is_finite():
+            raise WireError(f"non-finite DECIMAL literal: {value!r}")
+        sign, digits, exponent = dec.as_tuple()
+        assert isinstance(exponent, int)
+        if exponent < -scale:
+            raise WireError(f"DECIMAL value {value!r} exceeds scale {scale}")
+        mag = 0
+        for d in digits:
+            mag = mag * 10 + d
+        mag *= 10 ** (exponent + scale)
+        unscaled = -mag if sign else mag
+    if abs(unscaled) >= 10**width:
+        raise WireError(f"DECIMAL value {value!r} overflows DECIMAL({width}, {scale})")
+    return unscaled
+
+
+def format_decimal(unscaled: int, scale: int) -> str:
+    """Format an unscaled integer at `scale` using DuckDB canonical DECIMAL text."""
+    if scale == 0:
+        return str(unscaled)
+    sign = "-" if unscaled < 0 else ""
+    digits = str(abs(unscaled)).rjust(scale + 1, "0")
+    cut = len(digits) - scale
+    return f"{sign}{digits[:cut]}.{digits[cut:]}"
 
 
 @dataclass(frozen=True)
@@ -134,13 +285,14 @@ class Prepare:
 @dataclass
 class Chunk:
     rows: int
-    types: list[int]
+    types: list[LogicalType]
     columns: list[list[Any]]
+    constant_columns: set[int] = field(default_factory=set, compare=False, repr=False)
 
 
 @dataclass
 class Prepared:
-    types: list[int]
+    types: list[LogicalType]
     names: list[str]
     more: bool
     chunks: list[Chunk]
@@ -159,7 +311,7 @@ class Fetched:
     chunk_count: int
     total_batches: int | None
     batch_index: int | None
-    types: list[int] = field(default_factory=list)
+    types: list[LogicalType] = field(default_factory=list)
     chunks: list[Chunk] = field(default_factory=list)
 
 
@@ -255,6 +407,15 @@ class BinaryWriter:
     def fixed(self, value: int, size: int) -> None:
         self.buf.extend(int(value).to_bytes(size, "little", signed=False))
 
+    def fixed_s(self, value: int, size: int) -> None:
+        self.buf.extend(int(value).to_bytes(size, "little", signed=True))
+
+    def float32(self, value: float) -> None:
+        self.buf.extend(struct.pack("<f", value))
+
+    def float64(self, value: float) -> None:
+        self.buf.extend(struct.pack("<d", value))
+
     def field(self, field_id: int) -> None:
         self.fixed(field_id, 2)
 
@@ -305,6 +466,164 @@ class BinaryWriter:
         self.field(field_id)
         self.sleb(qid.upper)
         self.uleb(qid.lower)
+
+    def logical_type(self, typ: LogicalType) -> None:
+        if isinstance(typ, DecimalType):
+            self.index_field(100, TYPE_DECIMAL)
+            self.field(101)
+            self.bool(True)
+            self.index_field(100, TYPE_INFO_DECIMAL)
+            self.index_field(200, typ.width)
+            if typ.scale != 0:
+                self.index_field(201, typ.scale)
+            self.end_object()
+            self.end_object()
+            return
+        if typ not in TYPE_NAMES:
+            raise WireError(f"unsupported logical type {typ}")
+        self.index_field(100, typ)
+        self.end_object()
+
+    def _write_fixed_element(self, typ: LogicalType, value: Any, width: int) -> None:
+        if typ == TYPE_SQLNULL:
+            if value is not None:
+                raise WireError("SQLNULL column cannot contain non-null values")
+            self.fixed_s(-(1 << 31), 4)
+            return
+        if isinstance(typ, DecimalType):
+            if value is None:
+                if width == 16:
+                    self.fixed(0, 8)
+                    self.fixed_s(-(1 << 63), 8)
+                else:
+                    self.fixed_s(-(1 << (width * 8 - 1)), width)
+                return
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise WireError(f"DECIMAL value must be unscaled int or None, got {value!r}")
+            limit = 10**typ.width
+            if not (-limit < value < limit):
+                raise WireError(f"DECIMAL value {value} out of range for DECIMAL({typ.width}, {typ.scale})")
+            if width == 16:
+                self.fixed(value & 0xFFFFFFFFFFFFFFFF, 8)
+                self.fixed_s(value >> 64, 8)
+            else:
+                self.fixed_s(value, width)
+            return
+        if typ == TYPE_INTERVAL:
+            if value is None:
+                self.buf.extend(struct.pack("<iiq", -(1 << 31), -(1 << 31), -(1 << 63)))
+                return
+            if not isinstance(value, IntervalValue):
+                raise WireError(f"INTERVAL value must be IntervalValue or None, got {value!r}")
+            self.buf.extend(struct.pack("<iiq", value.months, value.days, value.micros))
+            return
+        if typ == TYPE_BOOLEAN:
+            self.fixed(0 if value is None else (1 if value else 0), 1)
+            return
+        if typ == TYPE_FLOAT:
+            self.float32(float("nan") if value is None else float(value))
+            return
+        if typ == TYPE_DOUBLE:
+            self.float64(float("nan") if value is None else float(value))
+            return
+        if typ in (TYPE_UTINYINT, TYPE_USMALLINT, TYPE_UINTEGER, TYPE_UBIGINT):
+            if value is None:
+                self.fixed(0, width)
+                return
+            max_u = (1 << (width * 8)) - 1
+            if isinstance(value, bool) or not isinstance(value, int) or not (0 <= value <= max_u):
+                raise WireError(f"unsigned value {value!r} out of {width}-byte range")
+            self.fixed(value, width)
+            return
+        # Signed integer and temporal scalars (TinyInt..BigInt, Date, Time, Timestamp)
+        min_s = -(1 << (width * 8 - 1))
+        max_s = (1 << (width * 8 - 1)) - 1
+        if value is None:
+            self.fixed_s(min_s, width)
+            return
+        if isinstance(value, bool) or not isinstance(value, int) or not (min_s <= value <= max_s):
+            raise WireError(f"signed value {value!r} out of {width}-byte range")
+        self.fixed_s(value, width)
+
+    def vector(self, typ: LogicalType, values: list[Any], *, constant: bool = False) -> None:
+        if constant:
+            if not values:
+                raise WireError("cannot encode 0-row vector as CONSTANT_VECTOR")
+            first = values[0]
+            if any(v != first for v in values):
+                raise WireError("CONSTANT_VECTOR requires all rows to be equal")
+            self.index_field(90, 2)
+            self.vector(typ, [first], constant=False)
+            return
+
+        if typ == TYPE_SQLNULL:
+            if any(v is not None for v in values):
+                raise WireError("SQLNULL column cannot contain non-null values")
+            has_mask = len(values) > 0
+        else:
+            has_mask = len(values) > 0 and any(v is None for v in values)
+
+        self.field(100)
+        self.bool(has_mask)
+        if has_mask:
+            mask_len = ((len(values) + 63) // 64) * 8
+            mask = bytearray([0xFF] * mask_len)
+            for idx, item in enumerate(values):
+                if item is None:
+                    mask[idx // 8] &= ~(1 << (idx % 8))
+            self.field(101)
+            self.blob(bytes(mask))
+
+        width = type_width(typ)
+        if width > 0:
+            self.index_field(102, len(values) * width)
+            for item in values:
+                self._write_fixed_element(typ, item, width)
+        else:
+            encoded: list[bytes] = []
+            byte_count = 0
+            for item in values:
+                if item is None:
+                    raw = b""
+                elif typ == TYPE_VARCHAR:
+                    if not isinstance(item, str):
+                        raise WireError(f"VARCHAR value must be str or None, got {item!r}")
+                    raw = item.encode("utf-8")
+                elif typ == TYPE_BLOB:
+                    if not isinstance(item, (bytes, bytearray)):
+                        raise WireError(f"BLOB value must be bytes or None, got {item!r}")
+                    raw = bytes(item)
+                else:
+                    raise WireError(f"unexpected variable-width type {typ}")
+                byte_count += len(raw)
+                encoded.append(raw)
+            self.index_field(107, byte_count)
+            self.index_field(108, len(encoded) * 4)
+            for raw in encoded:
+                self.fixed(len(raw), 4)
+            self.index_field(109, byte_count)
+            for raw in encoded:
+                self.buf.extend(raw)
+        self.end_object()
+
+    def chunk(self, chunk: Chunk) -> None:
+        if chunk.rows < 0 or chunk.rows > MAX_CHUNK_ROWS:
+            raise WireError(f"chunk rows {chunk.rows} out of range")
+        col_count = len(chunk.types)
+        if col_count == 0 or col_count > MAX_COLUMNS:
+            raise WireError(f"invalid column count {col_count}")
+        if len(chunk.columns) != col_count:
+            raise WireError("chunk column count mismatch")
+        self.index_field(100, chunk.rows)
+        self.index_field(101, col_count)
+        for typ in chunk.types:
+            self.logical_type(typ)
+        self.index_field(102, col_count)
+        for idx, (typ, col) in enumerate(zip(chunk.types, chunk.columns)):
+            if len(col) != chunk.rows:
+                raise WireError(f"chunk column {idx} length {len(col)} != {chunk.rows}")
+            self.vector(typ, col, constant=(idx in chunk.constant_columns))
+        self.end_object()
 
 
 class BinaryReader:
@@ -406,17 +725,69 @@ class BinaryReader:
         lower = self.uleb()
         return QueryId(upper, lower)
 
-    def logical_type(self) -> int:
+    def logical_type(self) -> LogicalType:
         self.field(100)
         type_id = self.uleb()
-        if self.peek_field() == 101:
-            raise WireError(f"unsupported logical type metadata for type {type_id}")
+        if type_id == TYPE_DECIMAL:
+            if not self.optional(101):
+                raise WireError("DECIMAL logical type missing DecimalTypeInfo (field 101)")
+            if not self.bool():
+                raise WireError("DECIMAL logical type has null DecimalTypeInfo")
+            self.field(100)
+            info_type = self.uleb()
+            if info_type != TYPE_INFO_DECIMAL:
+                info_name = TYPE_INFO_NAMES.get(info_type, f"UNKNOWN({info_type})")
+                raise WireError(
+                    f"unexpected LogicalTypeInfoType {info_name} ({info_type}) for DECIMAL"
+                )
+            if self.peek_field() in (101, 103):
+                raise WireError(f"unsupported DecimalTypeInfo field {self.peek_field()}")
+            width = self.optional_index(200, 0)
+            scale = self.optional_index(201, 0)
+            self.end_object()
+            self.end_object()
+            return DecimalType(width=width, scale=scale)
+
+        if self.optional(101):
+            if self.bool():
+                info_desc = "present"
+                if self.peek_field() == 100:
+                    self.pos += 2
+                    info_type = self.uleb()
+                    info_name = TYPE_INFO_NAMES.get(info_type, f"UNKNOWN({info_type})")
+                    info_desc = f"{info_name} ({info_type})"
+                raise WireError(
+                    f"unexpected LogicalTypeInfoType {info_desc} for logical type {type_id}"
+                )
         self.end_object()
         if type_id not in TYPE_NAMES:
             raise WireError(f"unsupported logical type {type_id}")
         return type_id
 
-    def vector(self, typ: int, rows: int) -> list[Any]:
+    def _read_fixed_element(self, typ: LogicalType, width: int) -> Any:
+        if typ == TYPE_BOOLEAN:
+            val_bits = self.fixed_u(1)
+            if val_bits not in (0, 1):
+                raise WireError(f"invalid BOOLEAN value byte {val_bits}")
+            return bool(val_bits)
+        if typ == TYPE_FLOAT:
+            return struct.unpack("<f", self.take(4))[0]
+        if typ == TYPE_DOUBLE:
+            return struct.unpack("<d", self.take(8))[0]
+        if typ == TYPE_INTERVAL:
+            months, days, micros = struct.unpack("<iiq", self.take(16))
+            return IntervalValue(months=months, days=days, micros=micros)
+        if isinstance(typ, DecimalType):
+            if width == 16:
+                lower = self.fixed_u(8)
+                upper = self.fixed_s(8)
+                return (upper << 64) | lower
+            return self.fixed_s(width)
+        if typ in (TYPE_UTINYINT, TYPE_USMALLINT, TYPE_UINTEGER, TYPE_UBIGINT):
+            return self.fixed_u(width)
+        return self.fixed_s(width)
+
+    def vector(self, typ: LogicalType, rows: int) -> list[Any]:
         encoding = self.optional_index(90, 0)
         if encoding == 0:
             count = rows
@@ -439,26 +810,29 @@ class BinaryReader:
                 return True
             return ((mask[idx // 8] >> (idx % 8)) & 1) == 1
 
-        width = TYPE_WIDTHS[typ]
+        if typ == TYPE_SQLNULL and count > 0:
+            if not has_mask or any(is_valid(i) for i in range(count)):
+                raise WireError("SQLNULL vector cannot contain non-null values")
+
+        width = type_width(typ)
         values: list[Any] = []
         if width > 0:
             self.field(102)
             raw_len = self.uleb()
             if raw_len != count * width:
                 raise WireError(f"incorrect fixed-width data size {raw_len} != {count * width}")
+            decimal_limit = 10**typ.width if isinstance(typ, DecimalType) else None
             for i in range(count):
-                if typ == 10:  # Boolean
-                    val_bits = self.fixed_u(1)
-                    val: Any = bool(val_bits)
-                elif typ == 22:  # Float
-                    val = struct.unpack("<f", self.take(4))[0]
-                elif typ == 23:  # Double
-                    val = struct.unpack("<d", self.take(8))[0]
-                elif typ in (28, 29, 30, 31):  # Unsigned
-                    val = self.fixed_u(width)
+                val = self._read_fixed_element(typ, width)
+                if not is_valid(i):
+                    values.append(None)
                 else:
-                    val = self.fixed_s(width)
-                values.append(val if is_valid(i) else None)
+                    if decimal_limit is not None and abs(val) >= decimal_limit:
+                        assert isinstance(typ, DecimalType)
+                        raise WireError(
+                            f"DECIMAL value {val} out of range for DECIMAL({typ.width}, {typ.scale})"
+                        )
+                    values.append(val)
         else:
             self.field(107)
             byte_count = self.uleb()
@@ -477,7 +851,7 @@ class BinaryReader:
                 raw = self.take(item_len)
                 if not is_valid(i):
                     values.append(None)
-                elif typ == 25:
+                elif typ == TYPE_VARCHAR:
                     values.append(raw.decode("utf-8"))
                 else:
                     values.append(raw)
@@ -536,12 +910,56 @@ def encode_message(message: Message) -> bytes:
         w.query_id(2, body.query_uuid)
         if body.inline_rows is not None:
             w.index_field(3, body.inline_rows)
+    elif isinstance(body, Prepared):
+        if len(body.types) != len(body.names):
+            raise WireError("Prepared result names and types differ")
+        if body.types:
+            w.index_field(1, len(body.types))
+            for typ in body.types:
+                w.logical_type(typ)
+            w.index_field(2, len(body.names))
+            for name in body.names:
+                w.text(name)
+        if body.more:
+            w.field(3)
+            w.bool(True)
+        if body.chunks:
+            if not body.types:
+                raise WireError("inline chunks require column types")
+            w.index_field(4, len(body.chunks))
+            for ch in body.chunks:
+                if ch.types != body.types:
+                    raise WireError("inline chunk schema mismatch")
+                w.bool(True)
+                w.field(300)
+                w.chunk(ch)
+                w.end_object()
+        w.query_id(5, body.query_uuid)
     elif isinstance(body, Fetch):
         w.query_id(1, body.query_uuid)
         if body.batch_index != 0:
             w.index_field(2, body.batch_index)
         if body.ack_index != 0:
             w.index_field(3, body.ack_index)
+    elif isinstance(body, Fetched):
+        if body.chunk_count != len(body.chunks):
+            raise WireError("Fetched chunk_count mismatch")
+        if body.chunk_count > MAX_CHUNKS:
+            raise WireError(f"too many chunks in batch: {body.chunk_count}")
+        if body.chunk_count > 0:
+            w.index_field(1, body.chunk_count)
+        if body.total_batches is not None:
+            w.index_field(2, body.total_batches)
+        if body.batch_index is not None:
+            w.index_field(3, body.batch_index)
+        w.end_object()
+        for ch in body.chunks:
+            if body.types and ch.types != body.types:
+                raise WireError("FETCH chunk schema mismatch")
+            w.chunk(ch)
+        if len(w.buf) > MAX_MESSAGE_BYTES:
+            raise WireError("message exceeds byte budget")
+        return bytes(w.buf)
     elif isinstance(body, Cancel):
         w.query_id(1, body.query_uuid)
     elif isinstance(body, Ack):
@@ -594,7 +1012,7 @@ def decode_message(data: bytes) -> Message:
         if chunk_count > MAX_CHUNKS:
             raise WireError(f"too many chunks in batch: {chunk_count}")
         chunks: list[Chunk] = []
-        types: list[int] = []
+        types: list[LogicalType] = []
         for _ in range(chunk_count):
             chunk = r.chunk()
             if not types:
@@ -647,7 +1065,7 @@ def decode_message(data: bytes) -> Message:
         inline_rows = None if raw_inline == UNSET_INDEX else raw_inline
         body = Prepare(sql=sql, query_uuid=qid, inline_rows=inline_rows)
     elif tag == MSG_PREPARE_RESPONSE:
-        types: list[int] = []
+        types: list[LogicalType] = []
         names: list[str] = []
         chunks: list[Chunk] = []
         if r.optional(1):
@@ -717,6 +1135,49 @@ def decode_message(data: bytes) -> Message:
     if r.pos != len(data):
         raise WireError(f"trailing bytes after message tag {tag}: {len(data) - r.pos}")
     return Message(body=body, connection=connection, query=query)
+
+
+def encode_raw_logical_type(
+    type_id: int,
+    *,
+    info_type: int | None = None,
+    info_body: bytes = b"",
+) -> bytes:
+    """Construct raw LogicalType bytes (including unsupported or invalid metadata) for refusal tests."""
+    w = BinaryWriter()
+    w.index_field(100, type_id)
+    if info_type is not None:
+        w.field(101)
+        w.bool(True)
+        w.index_field(100, info_type)
+        w.buf.extend(info_body)
+        w.end_object()
+    w.end_object()
+    return bytes(w.buf)
+
+
+def encode_prepared_with_raw_types(
+    raw_types: list[bytes],
+    names: list[str],
+    query_uuid: QueryId,
+    *,
+    connection: str = "",
+) -> bytes:
+    """Build a PREPARE_RESPONSE carrying raw LogicalType payloads for refusal tests."""
+    w = BinaryWriter()
+    w.index_field(1, MSG_PREPARE_RESPONSE)
+    w.text_field(2, connection)
+    w.index_field(3, UNSET_INDEX)
+    w.end_object()
+    w.index_field(1, len(raw_types))
+    for item in raw_types:
+        w.buf.extend(item)
+    w.index_field(2, len(names))
+    for name in names:
+        w.text(name)
+    w.query_id(5, query_uuid)
+    w.end_object()
+    return bytes(w.buf)
 
 
 def _extract_uuid(msg: Message | None) -> QueryId | None:
@@ -803,6 +1264,9 @@ def decode_trace_record(
         "client_query_id": req_msg.query if req_msg else None,
         "http": http_status,
     }
+    if isinstance(resp_body, (Prepared, Fetched)) and resp_body.types:
+        record["column_types"] = [type_name(t) for t in resp_body.types]
+
     if isinstance(resp_body, RemoteError):
         record["error"] = {
             "kind": resp_body.kind,
