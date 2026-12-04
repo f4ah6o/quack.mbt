@@ -8,14 +8,14 @@
   "audited_heads": {
     "f4ah6o/quack.mbt": "71a0fabd7f88e5671d90a7efa1e2042dbe52269b",
     "f4ah6o/quackwire.mbt": "56bca12c6f49e95150ef92887a076498a3681511",
-    "f4ah6o/duckdb.mbt": "2b3d18258c88cb90d67ae8e0d58b58825e12c680",
+    "f4ah6o/duckdb.mbt": "70ab47aa28f81d704527fcbfc8e976fe0c37f736",
     "f4ah6o/arrow.mbt": "2fd1c918fbb96c2206d2c5515df3aa1928f96af4",
     "f4ah6o/QMux.mbt": "d9628410858fc8593e171b1a7d2726e0bc073acd",
     "duckdb/duckdb": "8d78114e90a53823803660bf821f6073ac87da8c",
     "duckdb/duckdb-quack": "3bc63c01f80a13d57ca02a721dd13908c1d934c1",
     "tobilg/quack-protocol": "a61469783112bdc4048aa70e013c3cca35f6052d"
   },
-  "engine_pin": "e9986530d3f3a8358d6d89ce73f7298aabbb049f",
+  "engine_pin": "70ab47aa28f81d704527fcbfc8e976fe0c37f736",
   "features": [
     {
       "category": "wire",
@@ -184,18 +184,18 @@
         "native"
       ],
       "fixtures": [
-        "memory_test: 4100/5000/6500 rows, pipelined FETCH, ACK, cancellation",
+        "memory_test: 4100/5000/6500/200000 rows, pipelined FETCH, ACK, backpressure recovery, idle stream TTL, DISCONNECT mid-PREPARE, quack_active_connections(), cancellation",
         "scripts/oracle.py: real_client (moonbit-to-duckdb-fetch, moonbit-to-duckdb-cancel, duckdb-to-moonbit-fetch-seq, duckdb-to-moonbit-fetch-parallel)",
-        "scripts/oracle.py: wire_verifier (wire-to-duckdb-w1/w2/w3, wire-to-moonbit-w1/w2)"
+        "scripts/oracle.py: wire_verifier (wire-to-duckdb-w1/w2/w3, wire-to-moonbit-w1/w2/w3, wire-to-moonbit-resilience)"
       ],
       "directions": [
         "MoonBit ↔ MoonBit",
         "MoonBit native → DuckDB v2.0.1",
         "DuckDB v2.0.1 → MoonBit native",
-        "Wire verifier ↔ DuckDB v2.0.1 and MoonBit native (W1/W2)",
-        "Wire verifier → DuckDB v2.0.1 (in-flight W3)"
+        "Wire verifier ↔ DuckDB v2.0.1 and MoonBit native (W1/W2/W3)",
+        "Wire verifier → MoonBit native (200k stream, backpressure/recovery, DISCONNECT mid-PREPARE)"
       ],
-      "limitations": "Verified multi-batch INTEGER FETCH (sequential & parallel read-ahead, pre-ACK retry, terminal total+1/total+2, ACK(15)) and held-result CANCEL + reuse against DuckDB v2.0.1. Synchronized in-flight SQL interruption verified Wire verifier → DuckDB v2.0.1; MoonBit server in-flight SQL interruption is NOT RUN pending duckdb.mbt engine cancellation. Bounded materialized results on MoonBit server."
+      "limitations": "Verified multi-batch INTEGER FETCH (sequential & parallel read-ahead, pre-ACK retry, terminal total+1/total+2, ACK(15)), held-result CANCEL + reuse, and synchronized in-flight SQL interruption via quack_active_connections() + CANCEL(12) across Wire verifier → DuckDB v2.0.1 and Wire verifier → MoonBit native (0 not_run). MoonBit server streams lazily via duckdb.mbt QueryStream with bounded batch/byte backpressure (default 32 retained batches, 4 MiB/stream, 16 MiB/server) and verified 200,000-row (98-batch) streaming, Out of Memory backpressure + ACK recovery, and DISCONNECT mid-PREPARE interruption."
     },
     {
       "category": "server",
@@ -209,12 +209,14 @@
         "native"
       ],
       "fixtures": [
-        "memory_test"
+        "memory_test",
+        "scripts/oracle.py: wire_verifier (wire-to-moonbit-resilience)"
       ],
       "directions": [
-        "MoonBit ↔ MoonBit"
+        "MoonBit ↔ MoonBit",
+        "Wire verifier → MoonBit native"
       ],
-      "limitations": "Simple token authentication and a bounded session map. No custom authorization or resume."
+      "limitations": "Simple token authentication, bounded session map (max 32 sessions), idle stream TTL expiry, and heartbeat lease expiry verified over memory transport and Wire verifier → MoonBit native HTTP (including Invalid connection id stale rejection and fresh reconnect). No custom authorization or resume."
     },
     {
       "category": "transport",
@@ -372,13 +374,14 @@
         "native-macos"
       ],
       "fixtures": [
-        "scripts/oracle.py --browser (local macOS arm64): 34 pass (17 real_client, 17 wire_verifier), 0 fail, 1 not_run (wire-to-moonbit-w3), 2 explicitly_refused (wire_verifier: refusal-wire-codec-typeinfo [38], refusal-moonbit-unsupported-typeinfo [40])"
+        "scripts/oracle.py (without --browser, local macOS arm64): 35 pass (16 real_client, 19 wire_verifier), 0 fail, 0 not_run, 2 explicitly_refused (wire_verifier: refusal-wire-codec-typeinfo [38], refusal-moonbit-unsupported-typeinfo [40])"
       ],
       "directions": [
         "MoonBit native → DuckDB v2.0.1",
-        "DuckDB v2.0.1 → MoonBit native"
+        "DuckDB v2.0.1 → MoonBit native",
+        "Wire verifier ↔ DuckDB v2.0.1 and MoonBit native"
       ],
-      "limitations": "Verified connection, SELECT 42, multi-batch INTEGER FETCH (20,000 rows MoonBit→DuckDB; 10,000 rows DuckDB→MoonBit seq & parallel), held-result CANCEL, DECIMAL(16/32/64/128), INTERVAL, standalone SQLNULL, nested LIST/STRUCT/MAP, and DICTIONARY_VECTOR/SEQUENCE_VECTOR encodings against pinned DuckDB v2.0.1. MoonBit server in-flight SQL interruption remains NOT RUN pending duckdb.mbt engine cancellation integration; negative refusal scenarios are tracked under explicitly_refused separately from PASS."
+      "limitations": "Verified connection, SELECT 42, multi-batch INTEGER FETCH (20,000 rows MoonBit→DuckDB; 10,000 rows DuckDB→MoonBit seq & parallel), held-result CANCEL, DECIMAL(16/32/64/128), INTERVAL, standalone SQLNULL, nested LIST/STRUCT/MAP, and DICTIONARY_VECTOR/SEQUENCE_VECTOR encodings against pinned DuckDB v2.0.1. Wire verifier → MoonBit native also verifies synchronized in-flight SQL interruption (wire-to-moonbit-w3) and 200,000-row bounded streaming, Out of Memory backpressure + ACK recovery, session lease expiry/reconnect, and DISCONNECT mid-PREPARE (wire-to-moonbit-resilience), with 0 not_run. Negative refusal scenarios are tracked under explicitly_refused separately from PASS."
     },
     {
       "category": "end-to-end",
