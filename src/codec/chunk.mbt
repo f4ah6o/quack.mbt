@@ -665,6 +665,10 @@ fn Reader::read_vector(
     List(_) | Map(_, _) => {
       self.field(104)
       let list_size = self.count(max_cells)
+      if list_size.to_int64() * child_scale.to_int64() >
+        remaining.val.to_int64() {
+        raise Limit("result exceeds cell budget")
+      }
       self.field(105)
       let entry_count = self.uleb()
       if entry_count != count.to_uint64() {
@@ -672,6 +676,7 @@ fn Reader::read_vector(
       }
       let entries : Array[(Int32, Int32)] = []
       let limit = list_size.to_uint64()
+      let mut total_slice_elements : Int64 = 0L
       for i in 0..<count {
         self.field(100)
         let offset = self.uleb()
@@ -682,10 +687,49 @@ fn Reader::read_vector(
           if offset > limit || length > limit - offset {
             raise Malformed("list entry out of range")
           }
-          entries.push((offset.to_int(), length.to_int()))
+          let len = length.to_int()
+          total_slice_elements += len.to_int64()
+          if total_slice_elements * child_scale.to_int64() >
+            remaining.val.to_int64() {
+            raise Limit("result exceeds cell budget")
+          }
+          entries.push((offset.to_int(), len))
         } else {
           entries.push((0, 0))
         }
+      }
+      let next_scale = if list_size == 0 {
+        child_scale
+      } else {
+        let diff = Array::make(list_size + 1, 0)
+        for i in 0..<count {
+          if valid(i) {
+            let (off, len) = entries[i]
+            if len > 0 {
+              diff[off] += 1
+              diff[off + len] -= 1
+            }
+          }
+        }
+        let mut cur = 0
+        let mut max_ref = 0
+        for j in 0..<list_size {
+          cur += diff[j]
+          if cur > max_ref {
+            max_ref = cur
+          }
+        }
+        let mult = if max_ref > 1 { max_ref } else { 1 }
+        let scaled = child_scale.to_int64() * mult.to_int64()
+        if scaled > (max_cells + 1).to_int64() {
+          max_cells + 1
+        } else {
+          scaled.to_int()
+        }
+      }
+      if list_size > 0 &&
+        list_size.to_int64() * next_scale.to_int64() > remaining.val.to_int64() {
+        raise Limit("result exceeds cell budget")
       }
       self.field(106)
       let child_values = self.read_vector(
@@ -693,7 +737,7 @@ fn Reader::read_vector(
         list_size,
         remaining,
         depth + 1,
-        child_scale,
+        next_scale,
       )
       for i in 0..<count {
         if !valid(i) {
@@ -985,7 +1029,12 @@ fn Reader::chunk(
   self : Reader,
   expected : Array[Type]?,
   budget : Int32,
+  shared_budget? : Ref[Int32],
 ) -> (Array[Type], Chunk) raise WireError {
+  let remaining = match shared_budget {
+    Some(r) => r
+    None => Ref(budget)
+  }
   self.field(100)
   let rows = self.count(max_chunk_rows)
   self.field(101)
@@ -993,7 +1042,7 @@ fn Reader::chunk(
   if count == 0 {
     raise Malformed("chunk has no columns")
   }
-  if rows * count > budget {
+  if rows.to_int64() * count.to_int64() > remaining.val.to_int64() {
     raise Limit("result exceeds cell budget")
   }
   let types = []
@@ -1007,7 +1056,6 @@ fn Reader::chunk(
   if self.count(max_columns) != types.length() {
     raise Malformed("chunk column count mismatch")
   }
-  let remaining : Ref[Int32] = Ref(budget)
   let columns = []
   for typ in types {
     columns.push(self.vector(typ, rows, budget=remaining))
@@ -1021,11 +1069,16 @@ fn Writer::chunk(
   self : Writer,
   types : Array[Type],
   chunk : Chunk,
+  shared_budget? : Ref[Int32],
 ) -> Unit raise WireError {
   if chunk.rows < 0 ||
     chunk.rows > max_chunk_rows ||
     chunk.columns.length() != types.length() {
     raise Malformed("invalid chunk shape")
+  }
+  let remaining = match shared_budget {
+    Some(r) => r
+    None => Ref(max_cells)
   }
   self.index_field(100, chunk.rows.to_uint64())
   self.index_field(101, types.length().to_uint64())
@@ -1033,7 +1086,6 @@ fn Writer::chunk(
     self.logical_type(typ)
   }
   self.index_field(102, types.length().to_uint64())
-  let remaining : Ref[Int32] = Ref(max_cells)
   for index, column in chunk.columns {
     if column.length() != chunk.rows {
       raise Malformed("chunk column length mismatch")

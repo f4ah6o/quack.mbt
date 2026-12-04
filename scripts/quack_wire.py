@@ -75,6 +75,7 @@ TYPE_MAP = 102
 TYPE_ENUM = 104
 TYPE_UNION = 107
 TYPE_ARRAY = 108
+TYPE_VARIANT = 109
 TYPE_TUPLE = 110
 
 TYPE_INFO_INVALID = 0
@@ -563,6 +564,8 @@ class BinaryWriter:
             self.end_object()
             return
         if isinstance(typ, MapType):
+            if _depth + 1 > MAX_NESTING_DEPTH:
+                raise WireError(f"logical type nesting depth {_depth + 1} exceeds max {MAX_NESTING_DEPTH}")
             self.index_field(100, TYPE_MAP)
             self.field(101)
             self.bool(True)
@@ -571,7 +574,7 @@ class BinaryWriter:
             self.index_field(100, TYPE_STRUCT)
             self.field(101)
             self.bool(True)
-            self._write_struct_type_info((("key", typ.key), ("value", typ.value)), _depth=_depth)
+            self._write_struct_type_info((("key", typ.key), ("value", typ.value)), _depth=_depth + 1)
             self.end_object()
             self.end_object()
             self.end_object()
@@ -657,7 +660,6 @@ class BinaryWriter:
         _budget: list[int],
     ) -> None:
         list_size = len(child_values)
-        self._consume_cells(list_size, _budget)
         self.index_field(104, list_size)
         self.index_field(105, len(entries))
         for offset, length in entries:
@@ -675,6 +677,7 @@ class BinaryWriter:
         constant: bool = False,
         _depth: int = 0,
         _budget: list[int] | None = None,
+        _scale: int = 1,
     ) -> None:
         if _depth > MAX_NESTING_DEPTH:
             raise WireError(f"vector nesting depth {_depth} exceeds max {MAX_NESTING_DEPTH}")
@@ -686,9 +689,13 @@ class BinaryWriter:
             first = values[0]
             if any(v != first for v in values):
                 raise WireError("CONSTANT_VECTOR requires all rows to be equal")
+            child_scale = len(values) * _scale
+            if child_scale > _budget[0]:
+                raise WireError("result exceeds cell budget")
             self.index_field(90, 2)
-            self.vector(typ, [first], constant=False, _depth=_depth, _budget=_budget)
+            self.vector(typ, [first], constant=False, _depth=_depth, _budget=_budget, _scale=child_scale)
             return
+        self._consume_cells(len(values) * _scale, _budget)
 
         if typ == TYPE_SQLNULL:
             if any(v is not None for v in values):
@@ -718,7 +725,6 @@ class BinaryWriter:
                     raise WireError(f"STRUCT value must be dict or None, got {row!r}")
                 if len(row) != len(typ.fields) or set(row.keys()) != expected_set:
                     raise WireError(f"STRUCT keys {list(row.keys())!r} != {expected_names!r}")
-            self._consume_cells(len(values) * len(typ.fields), _budget)
             self.index_field(103, len(typ.fields))
             for name, child_typ in typ.fields:
                 child_vals = [None if row is None else row[name] for row in values]
@@ -762,7 +768,7 @@ class BinaryWriter:
                 entries,
                 StructType((("key", typ.key), ("value", typ.value))),
                 child_structs,
-                _depth=_depth,
+                _depth=_depth + 1,
                 _budget=_budget,
             )
             self.end_object()
@@ -810,7 +816,8 @@ class BinaryWriter:
             raise WireError("chunk column count mismatch")
         if _budget is None:
             _budget = [MAX_CELLS]
-        self._consume_cells(chunk.rows * col_count, _budget)
+        if chunk.rows * col_count > _budget[0]:
+            raise WireError("result exceeds cell budget")
         self.index_field(100, chunk.rows)
         self.index_field(101, col_count)
         for typ in chunk.types:
@@ -985,13 +992,15 @@ class BinaryReader:
             return ListType(child=child)
         if type_id == TYPE_MAP:
             self._read_type_info_header(TYPE_INFO_LIST, "MAP")
+            if _depth + 1 > MAX_NESTING_DEPTH:
+                raise WireError(f"logical type nesting depth {_depth + 1} exceeds max {MAX_NESTING_DEPTH}")
             self.field(200)
             self.field(100)
             child_id = self.uleb()
             if child_id != TYPE_STRUCT:
                 raise WireError(f"MAP child logical type must be STRUCT (100), got {child_id}")
             self._read_type_info_header(TYPE_INFO_STRUCT, "MAP child STRUCT")
-            fields = self._read_struct_fields(_depth=_depth)
+            fields = self._read_struct_fields(_depth=_depth + 1)
             self.end_object()
             if len(fields) != 2 or fields[0][0] != "key" or fields[1][0] != "value":
                 raise WireError(f"MAP child STRUCT must have fields ('key', 'value'), got {fields!r}")
@@ -1043,21 +1052,26 @@ class BinaryReader:
             raise WireError("result exceeds cell budget")
         budget[0] -= count
 
-    def _read_list_entries(self, count: int, list_size: int) -> list[tuple[int, int]]:
+    def _read_list_entries(
+        self, count: int, list_size: int, is_valid: Callable[[int], bool]
+    ) -> list[tuple[int, int]]:
         self.field(105)
         entry_count = self.uleb()
         if entry_count != count:
             raise WireError(f"LIST entry count {entry_count} != {count}")
         entries: list[tuple[int, int]] = []
-        for _ in range(entry_count):
+        for idx in range(entry_count):
             offset = self.optional_index(100, 0)
             length = self.optional_index(101, 0)
             self.end_object()
-            if offset > list_size or length > list_size - offset:
-                raise WireError(
-                    f"LIST entry (offset={offset}, length={length}) out of bounds for list_size={list_size}"
-                )
-            entries.append((offset, length))
+            if is_valid(idx):
+                if offset > list_size or length > list_size - offset:
+                    raise WireError(
+                        f"LIST entry (offset={offset}, length={length}) out of bounds for list_size={list_size}"
+                    )
+                entries.append((offset, length))
+            else:
+                entries.append((0, 0))
         return entries
 
     def _vector_with_encoding(
@@ -1067,11 +1081,13 @@ class BinaryReader:
         *,
         _depth: int = 0,
         _budget: list[int] | None = None,
+        _scale: int = 1,
     ) -> tuple[list[Any], int]:
         if _depth > MAX_NESTING_DEPTH:
             raise WireError(f"vector nesting depth {_depth} exceeds max {MAX_NESTING_DEPTH}")
         if _budget is None:
             _budget = [MAX_CELLS]
+        self._consume_cells(rows * _scale, _budget)
         encoding = self.optional_index(90, 0)
         if encoding == 0:
             count = rows
@@ -1079,6 +1095,7 @@ class BinaryReader:
             count = 1
         else:
             raise WireError(f"unsupported vector encoding {encoding} for rows={rows}")
+        child_scale = rows * _scale if encoding == 2 else _scale
         self.field(100)
         has_mask = self.bool()
         mask: bytes | None = None
@@ -1104,9 +1121,10 @@ class BinaryReader:
             child_count = self.uleb()
             if child_count != len(typ.fields):
                 raise WireError(f"STRUCT child vector count {child_count} != {len(typ.fields)}")
-            self._consume_cells(count * child_count, _budget)
             child_cols = [
-                self._vector_with_encoding(child_typ, count, _depth=_depth + 1, _budget=_budget)[0]
+                self._vector_with_encoding(
+                    child_typ, count, _depth=_depth + 1, _budget=_budget, _scale=child_scale
+                )[0]
                 for _name, child_typ in typ.fields
             ]
             self.end_object()
@@ -1117,51 +1135,73 @@ class BinaryReader:
                     values.append({name: child_cols[c_idx][i] for c_idx, (name, _) in enumerate(typ.fields)})
             return ([values[0]] * rows if encoding == 2 else values), encoding
 
-        if isinstance(typ, ListType):
+        if isinstance(typ, (ListType, MapType)):
             self.field(104)
             list_size = self.uleb()
-            self._consume_cells(list_size, _budget)
-            entries = self._read_list_entries(count, list_size)
-            self.field(106)
-            child_values, _ = self._vector_with_encoding(
-                typ.child, list_size, _depth=_depth + 1, _budget=_budget
-            )
-            self.end_object()
+            if list_size > MAX_CELLS or list_size * child_scale > _budget[0]:
+                raise WireError("result exceeds cell budget")
+            entries = self._read_list_entries(count, list_size, is_valid)
+            total_slice_elements = 0
             for i in range(count):
-                if not is_valid(i):
-                    values.append(None)
-                else:
+                if is_valid(i):
+                    total_slice_elements += entries[i][1]
+                    if total_slice_elements * child_scale > _budget[0]:
+                        raise WireError("result exceeds cell budget")
+            if list_size == 0:
+                next_scale = child_scale
+            else:
+                diff = [0] * (list_size + 1)
+                for i in range(count):
+                    if is_valid(i):
+                        off, ln = entries[i]
+                        if ln > 0:
+                            diff[off] += 1
+                            diff[off + ln] -= 1
+                cur = 0
+                max_ref = 0
+                for j in range(list_size):
+                    cur += diff[j]
+                    if cur > max_ref:
+                        max_ref = cur
+                mult = max_ref if max_ref > 1 else 1
+                next_scale = min(MAX_CELLS + 1, child_scale * mult)
+            if list_size > 0 and list_size * next_scale > _budget[0]:
+                raise WireError("result exceeds cell budget")
+            self.field(106)
+            if isinstance(typ, ListType):
+                child_values, _ = self._vector_with_encoding(
+                    typ.child, list_size, _depth=_depth + 1, _budget=_budget, _scale=next_scale
+                )
+                self.end_object()
+                for i in range(count):
+                    if not is_valid(i):
+                        values.append(None)
+                    else:
+                        offset, length = entries[i]
+                        values.append(child_values[offset : offset + length])
+            else:
+                child_structs, _ = self._vector_with_encoding(
+                    StructType((("key", typ.key), ("value", typ.value))),
+                    list_size,
+                    _depth=_depth + 1,
+                    _budget=_budget,
+                    _scale=next_scale,
+                )
+                self.end_object()
+                for i in range(count):
+                    if not is_valid(i):
+                        values.append(None)
+                        continue
                     offset, length = entries[i]
-                    values.append(child_values[offset : offset + length])
-            return ([values[0]] * rows if encoding == 2 else values), encoding
-
-        if isinstance(typ, MapType):
-            self.field(104)
-            list_size = self.uleb()
-            self._consume_cells(list_size, _budget)
-            entries = self._read_list_entries(count, list_size)
-            self.field(106)
-            child_structs, _ = self._vector_with_encoding(
-                StructType((("key", typ.key), ("value", typ.value))),
-                list_size,
-                _depth=_depth,
-                _budget=_budget,
-            )
-            self.end_object()
-            for i in range(count):
-                if not is_valid(i):
-                    values.append(None)
-                    continue
-                offset, length = entries[i]
-                pairs: list[tuple[Any, Any]] = []
-                for elem in child_structs[offset : offset + length]:
-                    if elem is None:
-                        raise WireError("MAP entry struct cannot be NULL")
-                    k = elem["key"]
-                    if k is None:
-                        raise WireError("MAP key cannot be NULL")
-                    pairs.append((k, elem["value"]))
-                values.append(pairs)
+                    pairs: list[tuple[Any, Any]] = []
+                    for elem in child_structs[offset : offset + length]:
+                        if elem is None:
+                            raise WireError("MAP entry struct cannot be NULL")
+                        k = elem["key"]
+                        if k is None:
+                            raise WireError("MAP key cannot be NULL")
+                        pairs.append((k, elem["value"]))
+                    values.append(pairs)
             return ([values[0]] * rows if encoding == 2 else values), encoding
 
         width = type_width(typ)
@@ -1229,7 +1269,8 @@ class BinaryReader:
         col_count = self.uleb()
         if col_count == 0 or col_count > MAX_COLUMNS:
             raise WireError(f"invalid column count {col_count}")
-        self._consume_cells(rows * col_count, _budget)
+        if rows * col_count > _budget[0]:
+            raise WireError("result exceeds cell budget")
         types = [self.logical_type() for _ in range(col_count)]
         self.field(102)
         vec_count = self.uleb()
