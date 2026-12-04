@@ -119,7 +119,7 @@ pub async fn serve(
           })
           return
         }
-        @async.with_timeout(8000, () => {
+        @async.with_timeout(15000, () => {
           if request.path == "/" && request.meth is Get {
             answer(
               conn, 200, "OK", b"DuckDB Quack RPC endpoint\n", "text/plain",
