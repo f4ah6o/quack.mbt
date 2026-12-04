@@ -424,3 +424,134 @@ test "out-of-order fetch_batch preserves contiguous ack frontier and rejects ski
   }
   assert_true(premature is Err(@client.State("invalid terminal batch count")))
 }
+
+///|
+test "DECIMAL(16/32/64/128), INTERVAL, and SQLNULL SQL execution over Quack bytes" {
+  let c = @client.Client::new()
+  let s = @server.Server::new("secret", () => "local-session")
+  ignore(@transport.exchange_memory(c, s, c.connect("secret"), 0L))
+  let sqlnull = @transport.exchange_memory(
+    c,
+    s,
+    c.query("SELECT NULL AS n"),
+    1L,
+  ).unwrap()
+  @debug.assert_eq(sqlnull.types, [@codec.SqlNull])
+  @debug.assert_eq(sqlnull.chunks[0].columns, [[@codec.Null]])
+  let sqlnull_multi = @transport.exchange_memory(
+    c,
+    s,
+    c.query("SELECT x FROM (VALUES (NULL), (NULL), (NULL)) t(x)"),
+    2L,
+  ).unwrap()
+  @debug.assert_eq(sqlnull_multi.types, [@codec.SqlNull])
+  @debug.assert_eq(sqlnull_multi.chunks[0].columns, [
+    [@codec.Null, @codec.Null, @codec.Null],
+  ])
+  let scalars = @transport.exchange_memory(
+    c,
+    s,
+    c.query(
+      "SELECT '12.34'::DECIMAL(4, 2) AS d16, '12345.6789'::DECIMAL(9, 4) AS d32, '123456789012.345678'::DECIMAL(18, 6) AS d64, '12345678901234567890123456789012345678'::DECIMAL(38, 0) AS d128, '-12345678901234567890.123456789012345678'::DECIMAL(38, 18) AS d128_neg, INTERVAL '1 year 2 months 3 days 04:05:06.789012' AS iv_pos, INTERVAL '-1 year -2 days -00:00:00.5' AS iv_neg, INTERVAL '0 seconds' AS iv_zero",
+    ),
+    3L,
+  ).unwrap()
+  @debug.assert_eq(scalars.types, [
+    @codec.Decimal(4, 2),
+    @codec.Decimal(9, 4),
+    @codec.Decimal(18, 6),
+    @codec.Decimal(38, 0),
+    @codec.Decimal(38, 18),
+    @codec.Interval,
+    @codec.Interval,
+    @codec.Interval,
+  ])
+  @debug.assert_eq(scalars.chunks[0].columns, [
+    [@codec.Decimal(0L, 1234UL)],
+    [@codec.Decimal(0L, 123456789UL)],
+    [@codec.Decimal(0L, 123456789012345678UL)],
+    [@codec.Decimal(669260594276348691L, 14143994781733811022UL)],
+    [@codec.Decimal(-669260594276348692L, 4302749291975740594UL)],
+    [@codec.Interval(14, 3, 14706789012L)],
+    [@codec.Interval(-12, -2, -500000L)],
+    [@codec.Interval(0, 0, 0L)],
+  ])
+  ignore(
+    @transport.exchange_memory(
+      c,
+      s,
+      c.query(
+        "CREATE TABLE scalar_rows(id INTEGER, amount DECIMAL(4, 2), span INTERVAL)",
+      ),
+      4L,
+    ),
+  )
+  ignore(
+    @transport.exchange_memory(
+      c,
+      s,
+      c.query(
+        "INSERT INTO scalar_rows VALUES (1, '12.34', INTERVAL '1 day'), (2, NULL, NULL), (3, '-4.56', INTERVAL '-2 hours')",
+      ),
+      5L,
+    ),
+  )
+  let rows = @transport.exchange_memory(
+    c,
+    s,
+    c.query("SELECT amount, span FROM scalar_rows ORDER BY id"),
+    6L,
+  ).unwrap()
+  @debug.assert_eq(rows.types, [@codec.Decimal(4, 2), @codec.Interval])
+  @debug.assert_eq(rows.chunks[0].columns, [
+    [
+      @codec.Decimal(0L, 1234UL),
+      @codec.Null,
+      @codec.Decimal(-1L, (-456L).reinterpret_as_uint64()),
+    ],
+    [
+      @codec.Interval(0, 1, 0L),
+      @codec.Null,
+      @codec.Interval(0, 0, -7200000000L),
+    ],
+  ])
+  let empty = @transport.exchange_memory(
+    c,
+    s,
+    c.query("SELECT amount, span, NULL AS n FROM scalar_rows WHERE false"),
+    7L,
+  ).unwrap()
+  @debug.assert_eq(empty.types, [
+    @codec.Decimal(4, 2),
+    @codec.Interval,
+    @codec.SqlNull,
+  ])
+  assert_true(empty.chunks.is_empty())
+  // Deferred FETCH over DECIMAL, INTERVAL, and SQLNULL.
+  let deferred = @transport.exchange_memory(
+    c,
+    s,
+    c.query(
+      "SELECT i::DECIMAL(9, 2) AS d, INTERVAL '1 day' AS iv, NULL AS n FROM range(2050) AS t(i)",
+      inline_rows=Some(0UL),
+    ),
+    8L,
+  ).unwrap()
+  assert_true(deferred.more)
+  let b1 = @transport.exchange_memory(c, s, c.fetch(), 9L).unwrap()
+  assert_eq(b1.chunks[0].rows, 2048)
+  let b2 = @transport.exchange_memory(c, s, c.fetch(), 10L).unwrap()
+  assert_eq(b2.chunks[0].rows, 2)
+  @debug.assert_eq(b2.chunks[0].columns[0], [
+    @codec.Decimal(0L, 204800UL),
+    @codec.Decimal(0L, 204900UL),
+  ])
+  @debug.assert_eq(b2.chunks[0].columns[1], [
+    @codec.Interval(0, 1, 0L),
+    @codec.Interval(0, 1, 0L),
+  ])
+  @debug.assert_eq(b2.chunks[0].columns[2], [@codec.Null, @codec.Null])
+  let term = @transport.exchange_memory(c, s, c.fetch(), 11L).unwrap()
+  assert_false(term.more)
+  ignore(@transport.exchange_memory(c, s, c.disconnect(), 12L))
+}
