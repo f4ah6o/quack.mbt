@@ -234,7 +234,7 @@
       "directions": [
         "Chromium / Firefox / WebKit: all four JS and Wasm-GC client/server pairs"
       ],
-      "limitations": "Same origin, reliable exchange within the active lease. Reload requires a new session."
+      "limitations": "Same origin, reliable exchange within the active lease, multi-batch streaming, steppable mid-PREPARE in-flight CANCEL(12), and peer reload/disconnect error propagation. Reload requires a new session."
     },
     {
       "category": "transport",
@@ -374,7 +374,7 @@
         "native-macos"
       ],
       "fixtures": [
-        "scripts/oracle.py (without --browser, local macOS arm64): 35 pass (16 real_client, 19 wire_verifier), 0 fail, 0 not_run, 2 explicitly_refused (wire_verifier: refusal-wire-codec-typeinfo [38], refusal-moonbit-unsupported-typeinfo [40])"
+        "scripts/oracle.py --browser (local macOS arm64): 36 pass (17 real_client, 19 wire_verifier), 0 fail, 0 not_run, 2 explicitly_refused (wire_verifier: refusal-wire-codec-typeinfo [38], refusal-moonbit-unsupported-typeinfo [40])"
       ],
       "directions": [
         "MoonBit native → DuckDB v2.0.1",
