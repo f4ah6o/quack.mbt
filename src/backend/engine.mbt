@@ -20,11 +20,14 @@ fn wire_type(typ : @engine.LogicalType) -> @codec.Type raise ExecutionError {
     UBigInt => UBigInt
     Float => Float
     Double => Double
+    Decimal(width, scale) => Decimal(width, scale)
     Varchar => Varchar
     Blob => Blob
     Date => Date
     Time => Time
     Timestamp => Timestamp
+    Interval => Interval
+    Null => SqlNull
     _ => raise Unsupported("engine result type \{@debug.to_string(typ)}")
   }
 }
@@ -42,11 +45,23 @@ fn wire_value(
     (TinyInt | SmallInt | Integer | BigInt, Int(value)) => Signed(value)
     (Float, Float(value)) => Float(value)
     (Double, Double(value)) => Double(value)
+    (Decimal(_, expected_scale), Decimal(unscaled, actual_scale)) if expected_scale ==
+      actual_scale => {
+      let upper = (unscaled >> 64).to_int64()
+      let lower = unscaled.to_uint64()
+      if (@bigint.BigInt::from_int64(upper) << 64) +
+        @bigint.BigInt::from_uint64(lower) !=
+        unscaled {
+        raise Limit("decimal value exceeds 128-bit range")
+      }
+      Decimal(upper, lower)
+    }
     (Varchar, String(value)) => Text(value)
     (Blob, Blob(value)) => Binary(value)
     (Date, Date(value)) => Signed(value.to_int64())
     (Timestamp, Timestamp(value)) => Signed(value)
     (Time, Temporal(kind=TimeMicros, value~, ..)) => Signed(value)
+    (Interval, Interval(iv)) => Interval(iv.months, iv.days, iv.micros)
     _ =>
       raise Unsupported(
         "engine value representation for \{@debug.to_string(typ)}",
