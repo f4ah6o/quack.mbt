@@ -40,6 +40,8 @@ fn wire_type(typ : @engine.LogicalType) -> @codec.Type raise ExecutionError {
       Struct(mapped)
     }
     Map(key_type, value_type) => Map(wire_type(key_type), wire_type(value_type))
+    Tuple(_) =>
+      raise Unsupported("engine result type Tuple (\{@debug.to_string(typ)})")
     _ => raise Unsupported("engine result type \{@debug.to_string(typ)}")
   }
 }
