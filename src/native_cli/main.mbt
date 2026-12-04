@@ -153,12 +153,20 @@ async fn main {
           .receive(
             @native_http.exchange(
               origin,
-              client.query(sql, inline_rows=Some(1UL)),
+              client.query(sql, inline_rows=Some(0UL)),
             ),
           )
           .unwrap()
-        if initial.more {
-          ignore(client.receive(@native_http.exchange(origin, client.fetch())))
+        let still_more = if initial.more {
+          let first = client
+            .receive(@native_http.exchange(origin, client.fetch()))
+            .unwrap()
+          first.more
+        } else {
+          false
+        }
+        guard still_more else {
+          fail("expected active multi-batch stream before cancel()")
         }
         ignore(client.receive(@native_http.exchange(origin, client.cancel())))
         let after_cancel = Ok(client.fetch()) catch { e => Err(e) }

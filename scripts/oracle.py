@@ -578,7 +578,7 @@ def scenario_moonbit_to_duckdb_fetch(duckdb_cli: str, moonbit_cli: str, out_dir:
 
 
 def scenario_moonbit_to_duckdb_cancel(duckdb_cli: str, moonbit_cli: str, out_dir: Path, env: dict[str, str]) -> dict[str, Any]:
-    setup_sql = "SET GLOBAL quack_prepare_inline_rows = 1;"
+    setup_sql = "SET GLOBAL quack_prepare_inline_rows = 1;\nSET GLOBAL quack_target_batch_bytes = 16384;"
     first_sql = "SELECT CAST(i AS INTEGER) AS n FROM range(20000) AS t(i) ORDER BY n"
     followup_sql = "SELECT 43 AS answer"
     with duckdb_server(duckdb_cli, setup_sql=setup_sql) as (peer_port, _):
@@ -625,7 +625,15 @@ def scenario_moonbit_to_duckdb_cancel(duckdb_cli: str, moonbit_cli: str, out_dir
         assert idx_p1 < idx_can < idx_p2, "expected PREPARE(1) -> CANCEL -> PREPARE(2) ordering"
         assert prepares[0]["needs_more_fetch"] is True, f"first query should leave more=True to cancel: {prepares[0]}"
         assert cancels[0]["query_uuid"] in (prepares[0]["query_uuid"], qw.QUERY_ID_ZERO.to_dict())
-        assert prepares[1]["needs_more_fetch"] is False
+        # Upstream DuckDB may report needs_more_fetch=True on a 1-row query if DriveQuery
+        # has not yet called Finish() when PREPARE drains batch 1; if so, one terminal FETCH follows.
+        if prepares[1]["needs_more_fetch"]:
+            followup_fetches = [
+                r
+                for r in records[idx_p2 + 1 :]
+                if r["request_tag"] == qw.MSG_FETCH_REQUEST and r["response_tag"] == qw.MSG_FETCH_RESPONSE
+            ]
+            assert any(r["chunk_count"] == 0 and r["total_batches"] == 0 for r in followup_fetches), followup_fetches
 
         term_fetches = [
             r

@@ -305,10 +305,10 @@ test "cancel exact, wildcard, idempotent, mismatch, post-cancel interrupt, and r
   assert_true(
     after_cancel_fetch
     is @codec.Error(
-      { kind: "Interrupt", message: "Interrupted: query was cancelled", .. },
+      { kind: "INTERRUPT", message: "Interrupted: query was cancelled", .. },
     ),
   )
-  // Reuse same connection, cancel via wildcard, verify Client::fetch sees Interrupt.
+  // Reuse same connection, cancel via wildcard, verify Client::fetch sees INTERRUPT.
   ignore(
     @transport.exchange_memory(
       c,
@@ -325,9 +325,9 @@ test "cancel exact, wildcard, idempotent, mismatch, post-cancel interrupt, and r
     e => Err(e)
   }
   guard client_interrupt is Err(@client.Remote(err)) else {
-    fail("expected Interrupt error on post-cancel fetch")
+    fail("expected INTERRUPT error on post-cancel fetch")
   }
-  assert_eq(err.kind, "Interrupt")
+  assert_eq(err.kind, "INTERRUPT")
   // Connection remains reusable after cancelled fetch.
   let followup = @transport.exchange_memory(c, s, c.query("SELECT 43"), 12L).unwrap()
   @debug.assert_eq(followup.chunks[0].columns, [[@codec.Signed(43L)]])

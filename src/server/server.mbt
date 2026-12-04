@@ -185,7 +185,7 @@ fn fetch(
   if session.stream is None &&
     session.active_query_id == Some(id) &&
     session.abort_error is Some(msg) {
-    return failure("Interrupt", msg)
+    return failure("INTERRUPT", msg)
   }
   guard session.stream is Some(stream) && stream.id == id else {
     return failure("Invalid Input", "Result has been closed")

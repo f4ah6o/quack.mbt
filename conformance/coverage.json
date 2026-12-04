@@ -6,13 +6,13 @@
     "protocol_version": 3
   },
   "audited_heads": {
-    "f4ah6o/quack.mbt": "0fcaeacb12659f7267aa2650ceaa3cab5d529ffc",
-    "f4ah6o/quackwire.mbt": "8165fb0f96c5b657d6f36653a3b26b643a93958d",
-    "f4ah6o/duckdb.mbt": "20d47c8cf90d0e00f397f0ef2464ea51143ef21e",
+    "f4ah6o/quack.mbt": "71a0fabd7f88e5671d90a7efa1e2042dbe52269b",
+    "f4ah6o/quackwire.mbt": "56bca12c6f49e95150ef92887a076498a3681511",
+    "f4ah6o/duckdb.mbt": "2b3d18258c88cb90d67ae8e0d58b58825e12c680",
     "f4ah6o/arrow.mbt": "2fd1c918fbb96c2206d2c5515df3aa1928f96af4",
     "f4ah6o/QMux.mbt": "d9628410858fc8593e171b1a7d2726e0bc073acd",
-    "duckdb/duckdb": "7eb04aa63d02b3e91b5c495b12f75eab5a867511",
-    "duckdb/duckdb-quack": "6c39be239cc827f2896c9fbfe6a6534a411536bc",
+    "duckdb/duckdb": "8d78114e90a53823803660bf821f6073ac87da8c",
+    "duckdb/duckdb-quack": "3bc63c01f80a13d57ca02a721dd13908c1d934c1",
     "tobilg/quack-protocol": "a61469783112bdc4048aa70e013c3cca35f6052d"
   },
   "engine_pin": "e9986530d3f3a8358d6d89ce73f7298aabbb049f",
@@ -36,7 +36,7 @@
         "MoonBit native → DuckDB v2.0.1",
         "DuckDB v2.0.1 → MoonBit native"
       ],
-      "limitations": "Evidence covers the serializer fields exercised by handshake, SELECT 42 and disconnect."
+      "limitations": "Evidence covers the serializer fields exercised by handshake, SELECT 42, multi-batch FETCH, ACK (15), CANCEL (12) and disconnect."
     },
     {
       "category": "wire",
@@ -98,9 +98,9 @@
     },
     {
       "category": "client/server",
-      "id": "sequential FETCH, retry before ACK, terminal count and CANCEL",
+      "id": "sequential and pipelined FETCH, retry before ACK, terminal count, ACK(15) and CANCEL",
       "status": "verified",
-      "reference": "Quack src/quack_server.cpp and src/serialize_quack_message.cpp",
+      "reference": "Quack src/quack_server.cpp, src/quack_fetch_ahead.cpp and src/serialize_quack_message.cpp",
       "implementation": "src/{codec,client,server}",
       "targets": [
         "js",
@@ -108,12 +108,18 @@
         "native"
       ],
       "fixtures": [
-        "memory_test: 4100 rows and cancellation"
+        "memory_test: 4100/5000/6500 rows, pipelined FETCH, ACK, cancellation",
+        "scripts/oracle.py: real_client (moonbit-to-duckdb-fetch, moonbit-to-duckdb-cancel, duckdb-to-moonbit-fetch-seq, duckdb-to-moonbit-fetch-parallel)",
+        "scripts/oracle.py: wire_verifier (wire-to-duckdb-w1/w2/w3, wire-to-moonbit-w1/w2)"
       ],
       "directions": [
-        "MoonBit ↔ MoonBit"
+        "MoonBit ↔ MoonBit",
+        "MoonBit native → DuckDB v2.0.1",
+        "DuckDB v2.0.1 → MoonBit native",
+        "Wire verifier ↔ DuckDB v2.0.1 and MoonBit native (W1/W2)",
+        "Wire verifier → DuckDB v2.0.1 (in-flight W3)"
       ],
-      "limitations": "Bounded materialized results. CANCEL releases retained results. In-flight SQL interruption and upstream FETCH/CANCEL conformance are pending."
+      "limitations": "Verified multi-batch INTEGER FETCH (sequential & parallel read-ahead, pre-ACK retry, terminal total+1/total+2, ACK(15)) and held-result CANCEL + reuse against DuckDB v2.0.1. Synchronized in-flight SQL interruption verified Wire verifier → DuckDB v2.0.1; MoonBit server in-flight SQL interruption is NOT RUN pending duckdb.mbt engine cancellation. Bounded materialized results on MoonBit server."
     },
     {
       "category": "server",
@@ -177,17 +183,19 @@
       "reference": "Quack src/quack_http_server.cpp",
       "implementation": "src/native_http",
       "targets": [
-        "native-linux"
+        "native-linux",
+        "native-macos"
       ],
       "fixtures": [
         "native_cli loopback",
-        "actions run 47137967684 / upstream-wire-fixtures"
+        "actions run 47137967684 / upstream-wire-fixtures",
+        "scripts/oracle.py"
       ],
       "directions": [
         "MoonBit native → DuckDB v2.0.1",
         "DuckDB v2.0.1 → MoonBit native"
       ],
-      "limitations": "Verified against the pinned executable for the inline INTEGER case."
+      "limitations": "Verified against the pinned executable for SELECT 42, multi-batch sequential/parallel INTEGER FETCH, and CANCEL."
     },
     {
       "category": "transport",
@@ -273,16 +281,18 @@
       "reference": "DuckDB v2.0.1 / Quack v3",
       "implementation": "scripts/oracle.py",
       "targets": [
-        "native-linux"
+        "native-linux",
+        "native-macos"
       ],
       "fixtures": [
-        "actions run 47137967684 / upstream-wire-fixtures"
+        "actions run 47137967684 / upstream-wire-fixtures",
+        "scripts/oracle.py: 12 pass, 0 fail, 1 not_run (wire-to-moonbit-w3 pending engine cancellation)"
       ],
       "directions": [
         "MoonBit native → DuckDB v2.0.1",
         "DuckDB v2.0.1 → MoonBit native"
       ],
-      "limitations": "Verified connection and typed SELECT 42 against the pinned executable."
+      "limitations": "Verified connection, SELECT 42, multi-batch INTEGER FETCH (20,000 rows MoonBit→DuckDB; 10,000 rows DuckDB→MoonBit seq & parallel), and held-result CANCEL against pinned DuckDB v2.0.1. MoonBit server in-flight SQL interruption remains NOT RUN pending duckdb.mbt engine cancellation."
     },
     {
       "category": "end-to-end",
