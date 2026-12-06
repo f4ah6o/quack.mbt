@@ -46,6 +46,16 @@ pub(all) struct Batch {
 
 ///|
 #derive(Eq, Debug)
+pub(all) struct SendData {
+  stream_id : String
+  types : Array[Type]
+  chunks : Array[Chunk]
+  total_batches : UInt64?
+  batch_index : UInt64?
+}
+
+///|
+#derive(Eq, Debug)
 pub(all) enum Body {
   Connect(Connect)
   Connected(Connected)
@@ -53,6 +63,8 @@ pub(all) enum Body {
   Prepared(QueryResult, QueryId)
   Fetch(QueryId, UInt64, UInt64)
   Fetched(Batch)
+  SendData(SendData)
+  SendDataResponse(UInt64?)
   Cancel(QueryId)
   Ack(QueryId)
   Disconnect
@@ -78,6 +90,8 @@ fn Body::tag(self : Body) -> UInt64 {
     Prepared(_, _) => 4UL
     Fetch(_, _, _) => 7UL
     Fetched(_) => 8UL
+    SendData(_) => 9UL
+    SendDataResponse(_) => 14UL
     Cancel(_) => 12UL
     Ack(_) => 15UL
     Success => 10UL
@@ -258,6 +272,26 @@ pub fn encode(message : Message) -> Bytes raise WireError {
         writer.index_field(3, index)
       }
     }
+    SendData(send) => {
+      if send.chunks.length() > max_chunks || send.types.length() > max_columns {
+        raise Limit("send_data exceeds chunk or column budget")
+      }
+      if !send.chunks.is_empty() && send.types.is_empty() {
+        raise Malformed("missing send_data chunk schema")
+      }
+      writer.text_field(1, send.stream_id)
+      if !send.chunks.is_empty() {
+        writer.index_field(2, send.chunks.length().to_uint64())
+      }
+      if send.total_batches is Some(total) {
+        writer.index_field(3, total)
+      }
+      if send.batch_index is Some(index) {
+        writer.index_field(4, index)
+      }
+    }
+    SendDataResponse(accept_budget) =>
+      writer.index_field(1, accept_budget.unwrap_or(unset_index))
     Cancel(id) => writer.query_id(1, id)
     Ack(id) => if id != { upper: 0L, lower: 0UL, } { writer.query_id(1, id) }
     Error(error) => {
@@ -284,11 +318,20 @@ pub fn encode(message : Message) -> Bytes raise WireError {
     Disconnect | Heartbeat | Success => ()
   }
   writer.field(end_object)
-  if message.body is Fetched(batch) {
-    let remaining : Ref[Int32] = Ref(max_cells)
-    for chunk in batch.chunks {
-      writer.chunk(batch.types, chunk, shared_budget=remaining)
+  match message.body {
+    Fetched(batch) => {
+      let remaining : Ref[Int32] = Ref(max_cells)
+      for chunk in batch.chunks {
+        writer.chunk(batch.types, chunk, shared_budget=remaining)
+      }
     }
+    SendData(send) => {
+      let remaining : Ref[Int32] = Ref(max_cells)
+      for chunk in send.chunks {
+        writer.chunk(send.types, chunk, shared_budget=remaining)
+      }
+    }
+    _ => ()
   }
   if writer.bytes.length() > max_message_bytes {
     raise Limit("message exceeds byte budget")
@@ -319,6 +362,43 @@ fn Reader::batch(self : Reader) -> Batch raise WireError {
 }
 
 ///|
+fn Reader::send_data(self : Reader) -> SendData raise WireError {
+  let stream_id = self.optional_text(1)
+  let count = self.optional_index(2, 0UL)
+  if count > max_chunks.to_uint64() {
+    raise Limit("too many chunks in send_data")
+  }
+  let total_value = self.optional_index(3, unset_index)
+  let index_value = self.optional_index(4, unset_index)
+  let total_batches = if total_value == unset_index {
+    None
+  } else {
+    Some(total_value)
+  }
+  let batch_index = if index_value == unset_index {
+    None
+  } else {
+    Some(index_value)
+  }
+  self.field(end_object)
+  let mut schema = None
+  let chunks = []
+  let remaining : Ref[Int32] = Ref(max_cells)
+  for _ in 0..<count.to_int() {
+    let (types, chunk) = self.chunk(schema, max_cells, shared_budget=remaining)
+    schema = Some(types)
+    chunks.push(chunk)
+  }
+  {
+    stream_id,
+    types: schema.unwrap_or([]),
+    chunks,
+    total_batches,
+    batch_index,
+  }
+}
+
+///|
 pub fn decode(bytes : Bytes) -> Message raise WireError {
   if bytes.length() > max_message_bytes {
     raise Limit("message exceeds byte budget")
@@ -337,6 +417,13 @@ pub fn decode(bytes : Bytes) -> Message raise WireError {
       raise Malformed("trailing batch bytes")
     }
     return { connection, query, body: Fetched(batch), }
+  }
+  if tag == 9UL {
+    let send = reader.send_data()
+    if reader.position != bytes.length() {
+      raise Malformed("trailing send_data bytes")
+    }
+    return { connection, query, body: SendData(send), }
   }
   let body = match tag {
     1UL => {
@@ -378,6 +465,10 @@ pub fn decode(bytes : Bytes) -> Message raise WireError {
       Fetch(id, index, ack)
     }
     12UL => Cancel(reader.query_id(1))
+    14UL => {
+      let raw = reader.optional_index(1, unset_index)
+      SendDataResponse(if raw == unset_index { None } else { Some(raw) })
+    }
     15UL => Ack(reader.optional_query_id(1))
     10UL => Success
     11UL => Disconnect

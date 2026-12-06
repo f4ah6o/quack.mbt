@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-engine_pin=70ab47aa28f81d704527fcbfc8e976fe0c37f736
+engine_pin=91514f3c2dc629ab2fc3b13dc62052d2a852de43
 if [[ ! -e vendor/moon.mod ]]; then
   git init vendor
   git -C vendor fetch --depth=1 https://github.com/f4ah6o/duckdb.mbt.git "$engine_pin"

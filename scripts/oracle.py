@@ -4652,6 +4652,185 @@ def scenario_refusal_moonbit(moonbit_cli: str, env: dict[str, str]) -> dict[str,
     return {"refused_cases": refused}
 
 
+def scenario_duckdb_attach_moonbit(
+    duckdb_cli: str,
+    moonbit_cli: str,
+    out_dir: Path,
+    env: dict[str, str],
+) -> dict[str, Any]:
+    with moonbit_server(moonbit_cli, env) as (peer_port, _):
+        with recorder(peer_port, out_dir / "duckdb-attach-moonbit") as (port, records):
+            sql = f"""
+LOAD quack;
+CREATE TABLE local_src(k INTEGER, v VARCHAR);
+INSERT INTO local_src VALUES (100, 'hundred'), (200, 'two_hundred');
+ATTACH 'quack:127.0.0.1:{port}' AS r (TOKEN '{TOKEN}');
+CREATE TABLE r.items(id INTEGER, name VARCHAR, price DOUBLE);
+INSERT INTO r.items VALUES (1, 'apple', 1.5), (2, 'banana', 2.5), (3, 'cherry', 3.5);
+SHOW ALL TABLES;
+SELECT id, name FROM r.items WHERE id >= 2 ORDER BY id LIMIT 2;
+CREATE TABLE r.t2(k INTEGER, v VARCHAR);
+INSERT INTO r.t2 SELECT k, v FROM local_src;
+BEGIN;
+INSERT INTO r.t2 VALUES (300, 'rolled_back');
+ROLLBACK;
+BEGIN;
+INSERT INTO r.t2 VALUES (400, 'committed');
+COMMIT;
+SELECT k, v FROM r.t2 ORDER BY k;
+DETACH r;
+"""
+            output = run(duckdb_cli, sql)
+    assert "banana" in output and "cherry" in output, output
+    assert "hundred" in output and "two_hundred" in output, output
+    assert "committed" in output and "rolled_back" not in output, output
+    _check_wire_trace(records)
+    send_reqs = [r for r in records if r["request_tag"] == qw.MSG_SEND_DATA_REQUEST]
+    send_resps = [r for r in records if r["response_tag"] == qw.MSG_SEND_DATA_RESPONSE]
+    assert len(send_reqs) >= 2, f"expected >=2 SEND_DATA_REQUEST frames, got {len(send_reqs)}"
+    assert len(send_resps) == len(send_reqs), f"SEND_DATA_RESPONSE count mismatch"
+    assert not [r for r in records if r["response_tag"] == qw.MSG_ERROR_RESPONSE], records
+    return {
+        "exchanges": len(records),
+        "send_data_frames": len(send_reqs),
+    }
+
+
+def scenario_moonbit_attach_duckdb(
+    duckdb_cli: str,
+    moonbit_cli: str,
+    out_dir: Path,
+    env: dict[str, str],
+) -> dict[str, Any]:
+    setup_sql = """
+CREATE TABLE items(id INTEGER, name VARCHAR, price DOUBLE);
+INSERT INTO items VALUES (1, 'apple', 1.5), (2, 'banana', 2.5), (3, 'cherry', 3.5);
+"""
+    with duckdb_server(duckdb_cli, setup_sql=setup_sql) as (peer_port, _):
+        with recorder(peer_port, out_dir / "moonbit-attach-duckdb") as (port, records):
+            proc = subprocess.run(
+                [moonbit_cli, "attach-verify", f"http://127.0.0.1:{port}"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            assert proc.returncode == 0, f"attach-verify failed: {proc.stdout}\n{proc.stderr}"
+            assert "ATTACH_VERIFY_OK" in proc.stdout, proc.stdout
+    _check_wire_trace(records)
+    send_reqs = [r for r in records if r["request_tag"] == qw.MSG_SEND_DATA_REQUEST]
+    send_resps = [r for r in records if r["response_tag"] == qw.MSG_SEND_DATA_RESPONSE]
+    assert len(send_reqs) >= 2, f"expected >=2 SEND_DATA_REQUEST frames, got {len(send_reqs)}"
+    assert len(send_resps) == len(send_reqs), f"SEND_DATA_RESPONSE count mismatch"
+    assert not [r for r in records if r["response_tag"] == qw.MSG_ERROR_RESPONSE], records
+    return {
+        "exchanges": len(records),
+        "send_data_frames": len(send_reqs),
+        "stdout": proc.stdout.strip(),
+    }
+
+
+def scenario_wire_to_send_data(
+    server_ctx: Any,
+    out_dir: Path,
+    subdir: str,
+    *,
+    verify_isolation: bool = False,
+) -> dict[str, Any]:
+    with server_ctx as (peer_port, _):
+        with recorder(peer_port, out_dir / subdir) as (port, records):
+            c1 = qw.QuackWireClient("127.0.0.1", port)
+            ex = c1.connect(TOKEN)
+            assert isinstance(ex.response.body, qw.Connected), ex.response.body
+
+            # Create target table.
+            ex = c1.prepare("CREATE TABLE sd_dst(k INTEGER, v VARCHAR)")
+            assert isinstance(ex.response.body, qw.Prepared), ex.response.body
+
+            # Unknown stream_id fails explicitly.
+            bad = c1.send_data("no-such-stream", total_batches=0)
+            assert isinstance(bad.response.body, qw.RemoteError), bad.response.body
+
+            # PREPARE scan_data_from_quack_client with inline_rows=0.
+            stream_id = "wire-sd-stream-1"
+            ex = c1.prepare(
+                f"INSERT INTO main.sd_dst SELECT * FROM scan_data_from_quack_client('{stream_id}', NULL::STRUCT(col0 INTEGER, col1 VARCHAR), ordered := true)",
+                inline_rows=0,
+            )
+            assert isinstance(ex.response.body, qw.Prepared), ex.response.body
+            assert ex.response.body.more, "expected more=True for scan_data_from_quack_client"
+            qid = ex.response.body.query_uuid
+
+            # Send batch 1 (and idempotently retry batch 1).
+            chunk = qw.Chunk(
+                types=[qw.TYPE_INTEGER, qw.TYPE_VARCHAR],
+                rows=2,
+                columns=[[10, 20], ["ten", "twenty"]],
+            )
+            r1 = c1.send_data(stream_id, chunks=[chunk], batch_index=1)
+            assert isinstance(r1.response.body, qw.SendDataResponse), r1.response.body
+            r1_dup = c1.send_data(stream_id, chunks=[chunk], batch_index=1)
+            assert isinstance(r1_dup.response.body, qw.SendDataResponse), r1_dup.response.body
+
+            # Terminal SEND_DATA with total_batches=1.
+            eof = c1.send_data(stream_id, total_batches=1)
+            assert isinstance(eof.response.body, qw.SendDataResponse), eof.response.body
+
+            # Drain FETCH to complete INSERT.
+            idx = 1
+            while True:
+                f = c1.fetch(qid, idx, idx - 1)
+                assert isinstance(f.response.body, qw.Fetched), f.response.body
+                if f.response.body.total_batches is not None:
+                    break
+                idx += 1
+
+            # Verify exact rows (no duplicate from retry).
+            sel = c1.prepare("SELECT k, v FROM sd_dst ORDER BY k")
+            assert isinstance(sel.response.body, qw.Prepared), sel.response.body
+            rows = []
+            for ch in sel.response.body.chunks:
+                for i in range(ch.rows):
+                    rows.append((ch.columns[0][i], ch.columns[1][i]))
+            assert rows == [(10, "ten"), (20, "twenty")], rows
+
+            if verify_isolation:
+                c2 = qw.QuackWireClient("127.0.0.1", port)
+                assert isinstance(c2.connect(TOKEN).response.body, qw.Connected)
+                assert isinstance(c1.prepare("BEGIN TRANSACTION").response.body, qw.Prepared)
+                assert isinstance(
+                    c1.prepare("INSERT INTO sd_dst VALUES (30, 'thirty')").response.body,
+                    qw.Prepared,
+                )
+                s1 = c1.prepare("SELECT count(*) FROM sd_dst")
+                s2 = c2.prepare("SELECT count(*) FROM sd_dst")
+                assert s1.response.body.chunks[0].columns[0] == [3], s1.response.body
+                assert s2.response.body.chunks[0].columns[0] == [2], s2.response.body
+                assert isinstance(c1.prepare("ROLLBACK").response.body, qw.Prepared)
+                s1_rb = c1.prepare("SELECT count(*) FROM sd_dst")
+                assert s1_rb.response.body.chunks[0].columns[0] == [2], s1_rb.response.body
+                assert isinstance(c1.prepare("BEGIN TRANSACTION").response.body, qw.Prepared)
+                assert isinstance(
+                    c1.prepare("INSERT INTO sd_dst VALUES (40, 'forty')").response.body,
+                    qw.Prepared,
+                )
+                assert isinstance(c1.prepare("COMMIT").response.body, qw.Prepared)
+                s2_after = c2.prepare("SELECT count(*) FROM sd_dst")
+                assert s2_after.response.body.chunks[0].columns[0] == [3], s2_after.response.body
+                assert isinstance(c2.disconnect().response.body, qw.Success)
+
+            assert isinstance(c1.disconnect().response.body, qw.Success)
+
+    _check_wire_trace(records)
+    send_resps = [r for r in records if r["response_tag"] == qw.MSG_SEND_DATA_RESPONSE]
+    assert len(send_resps) == 3, f"expected 3 SEND_DATA_RESPONSE frames, got {len(send_resps)}"
+    return {
+        "exchanges": len(records),
+        "send_data_responses": len(send_resps),
+        "verified_isolation": verify_isolation,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
@@ -4850,6 +5029,22 @@ def main() -> int:
             trace_dir="duckdb-to-moonbit-vectors",
             fn=lambda _: scenario_duckdb_to_moonbit_vectors(args.duckdb, args.moonbit, args.out, env),
         )
+        run_scenario(
+            results,
+            scenario_id="moonbit-attach-duckdb",
+            client_kind="real_client",
+            direction="MoonBit native → DuckDB v2.0.1",
+            trace_dir="moonbit-attach-duckdb",
+            fn=lambda _: scenario_moonbit_attach_duckdb(args.duckdb, args.moonbit, args.out, env),
+        )
+        run_scenario(
+            results,
+            scenario_id="duckdb-attach-moonbit",
+            client_kind="real_client",
+            direction="DuckDB v2.0.1 → MoonBit native",
+            trace_dir="duckdb-attach-moonbit",
+            fn=lambda _: scenario_duckdb_attach_moonbit(args.duckdb, args.moonbit, args.out, env),
+        )
 
     # 3a. Wire Verifier -> DuckDB v2.0.1 (and DuckDB <- Wire Verifier server)
     run_scenario(
@@ -4928,6 +5123,16 @@ def main() -> int:
         direction="DuckDB v2.0.1 ← Wire verifier",
         trace_dir="duckdb-from-wire-vectors",
         fn=lambda _: scenario_from_wire_duckdb_vectors(args.duckdb, args.out),
+    )
+    run_scenario(
+        results,
+        scenario_id="wire-to-duckdb-send-data",
+        client_kind="wire_verifier",
+        direction="Wire verifier → DuckDB v2.0.1",
+        trace_dir="wire-to-duckdb-send-data",
+        fn=lambda _: scenario_wire_to_send_data(
+            duckdb_server(args.duckdb), args.out, "wire-to-duckdb-send-data", verify_isolation=False
+        ),
     )
 
     if not args.duckdb_only:
@@ -5015,6 +5220,19 @@ def main() -> int:
             direction="MoonBit native ← Wire verifier",
             trace_dir="moonbit-from-wire-vectors",
             fn=lambda _: scenario_from_wire_moonbit_vectors(args.moonbit, args.out, env),
+        )
+        run_scenario(
+            results,
+            scenario_id="wire-to-moonbit-send-data",
+            client_kind="wire_verifier",
+            direction="Wire verifier → MoonBit native",
+            trace_dir="wire-to-moonbit-send-data",
+            fn=lambda _: scenario_wire_to_send_data(
+                moonbit_server(args.moonbit, env),
+                args.out,
+                "wire-to-moonbit-send-data",
+                verify_isolation=True,
+            ),
         )
 
     # 4. Explicit Named Refusal Checks (excluded from upstream PASS counts!)

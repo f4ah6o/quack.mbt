@@ -301,9 +301,113 @@ async fn main {
       let iters = @string.parse_int(raw_iters, radix=10)
       run_bench(layer, workload, address, token, iters)
     }
+    [_, "attach-verify", origin] => {
+      let session = @remote.RemoteSession::connect(token, bytes => {
+        @native_http.exchange_sync(origin, bytes)
+      })
+      defer session.close()
+      let db = @engine.Database::new()
+      @remote.attach_remote(db, "rem", session)
+      let conn = db.connect()
+      defer conn.close()
+      let exec_rows = fn(sql : String) -> Array[Array[String]] raise {
+        let out = match conn.execute(sql) {
+          Ok(o) => o
+          Err(err) =>
+            fail("attach-verify SQL failed (\{sql}): \{err.message()}")
+        }
+        let rows : Array[Array[String]] = []
+        for chunk in out.chunks {
+          for r in 0..<chunk.row_count {
+            let row : Array[String] = []
+            for c in 0..<chunk.columns.length() {
+              row.push(chunk.columns[c].value_at(r).to_canonical_string())
+            }
+            rows.push(row)
+          }
+        }
+        rows
+      }
+      // 1. Catalog discovery
+      let discovered = exec_rows(
+        "SELECT database_name, schema_name, table_name FROM duckdb_tables() WHERE database_name = 'rem' AND table_name = 'items'",
+      )
+      guard discovered == [["rem", "main", "items"]] else {
+        fail("catalog discovery mismatch: \{@debug.to_string(discovered)}")
+      }
+      // 2. Projection pushdown
+      session.clear_recorded_queries()
+      let names = exec_rows("SELECT name FROM rem.items ORDER BY name")
+      guard names == [["apple"], ["banana"], ["cherry"]] else {
+        fail("projection query mismatch: \{@debug.to_string(names)}")
+      }
+      let mut saw_proj = false
+      for q in session.recorded_queries() {
+        if q == "SELECT \"name\" FROM \"main\".\"items\"" {
+          saw_proj = true
+        }
+      }
+      guard saw_proj else {
+        fail("expected projection pushdown SQL in recorded queries")
+      }
+      // 3. Predicate pushdown
+      session.clear_recorded_queries()
+      let filtered = exec_rows(
+        "SELECT id, name FROM rem.items WHERE id >= 2 ORDER BY id LIMIT 2",
+      )
+      guard filtered == [["2", "banana"], ["3", "cherry"]] else {
+        fail("predicate query mismatch: \{@debug.to_string(filtered)}")
+      }
+      let mut saw_pred = false
+      for q in session.recorded_queries() {
+        if q.contains("WHERE") && q.contains("\"id\" >= 2") {
+          saw_pred = true
+        }
+      }
+      guard saw_pred else {
+        fail("expected predicate pushdown SQL in recorded queries")
+      }
+      // 4. Local-remote JOIN
+      ignore(exec_rows("CREATE TABLE local_qty(item_id INTEGER, qty INTEGER)"))
+      ignore(exec_rows("INSERT INTO local_qty VALUES (1, 10), (3, 5)"))
+      let joined = exec_rows(
+        "SELECT l.item_id, r.name, l.qty FROM local_qty l JOIN rem.items r ON l.item_id = r.id ORDER BY l.item_id",
+      )
+      guard joined == [["1", "apple", "10"], ["3", "cherry", "5"]] else {
+        fail("local-remote join mismatch: \{@debug.to_string(joined)}")
+      }
+      // 5. Remote write via SEND_DATA (9) -> SEND_DATA_RESPONSE (14)
+      let before_send = session.send_data_count()
+      ignore(exec_rows("INSERT INTO rem.items VALUES (4, 'date', 4.5)"))
+      guard session.send_data_count() > before_send else {
+        fail("expected SEND_DATA frames for remote INSERT")
+      }
+      let after_ins = exec_rows("SELECT id, name FROM rem.items WHERE id = 4")
+      guard after_ins == [["4", "date"]] else {
+        fail("post-insert query mismatch: \{@debug.to_string(after_ins)}")
+      }
+      // 6. Transaction rollback and commit
+      ignore(exec_rows("BEGIN TRANSACTION"))
+      ignore(exec_rows("INSERT INTO rem.items VALUES (5, 'rolled_back', 5.5)"))
+      ignore(exec_rows("ROLLBACK"))
+      let after_rb = exec_rows("SELECT count(*) FROM rem.items")
+      guard after_rb == [["4"]] else {
+        fail("post-rollback count mismatch: \{@debug.to_string(after_rb)}")
+      }
+      ignore(exec_rows("BEGIN TRANSACTION"))
+      ignore(exec_rows("INSERT INTO rem.items VALUES (6, 'committed', 6.5)"))
+      ignore(exec_rows("COMMIT"))
+      let after_commit = exec_rows("SELECT count(*) FROM rem.items")
+      guard after_commit == [["5"]] else {
+        fail("post-commit count mismatch: \{@debug.to_string(after_commit)}")
+      }
+      println(
+        "ATTACH_VERIFY_OK send_data=\{session.send_data_count()} queries=\{session.recorded_queries().length()}",
+      )
+    }
     _ =>
       fail(
-        "Usage: native_cli serve 127.0.0.1:9494 | query [--inline-rows N] http://host:port SQL | query-ws ws://host:port/quack/ws SQL | query-qmux ws://host:port/quack/qmux SQL | query-cancel ... | query-retry ... | bench LAYER WORKLOAD ADDR ITERS",
+        "Usage: native_cli serve 127.0.0.1:9494 | query [--inline-rows N] http://host:port SQL | query-ws ws://host:port/quack/ws SQL | query-qmux ws://host:port/quack/qmux SQL | query-cancel ... | query-retry ... | bench LAYER WORKLOAD ADDR ITERS | attach-verify http://host:port",
       )
   }
 }

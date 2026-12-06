@@ -2299,3 +2299,76 @@ test "Writer sequence/dictionary compression selection, -0.0 preservation, and b
   }
   assert_true(over_budget_encode is Err(Limit(_)))
 }
+
+///|
+test "SEND_DATA (9) and SEND_DATA_RESPONSE (14) wire round-trip and exact DuckDB v2.0.1 framing" {
+  // Exact DuckDB v2.0.1 SEND_DATA_RESPONSE (14) with unset accept_budget
+  let expected_resp = b"\x01\x00\x0e\x03\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\xff\xff\x01\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\xff\xff"
+  let resp_msg : Message = {
+    connection: "",
+    query: None,
+    body: SendDataResponse(None),
+  }
+  let encoded_resp = encode(resp_msg)
+  assert_eq(encoded_resp, expected_resp)
+  assert_eq(decode(encoded_resp), resp_msg)
+
+  // SEND_DATA_RESPONSE with explicit accept_budget
+  let resp_budget : Message = {
+    connection: "",
+    query: None,
+    body: SendDataResponse(Some(4096UL)),
+  }
+  assert_eq(decode(encode(resp_budget)), resp_budget)
+
+  // SEND_DATA data batch with chunks
+  let data_msg : Message = {
+    connection: "conn-1",
+    query: Some(9UL),
+    body: SendData({
+      stream_id: "stream-abc",
+      types: [Integer, Varchar],
+      chunks: [
+        {
+          rows: 2,
+          columns: [
+            [Signed(100L), Signed(200L)],
+            [Text("hundred"), Text("two_hundred")],
+          ],
+        },
+      ],
+      total_batches: None,
+      batch_index: Some(1UL),
+    }),
+  }
+  assert_eq(decode(encode(data_msg)), data_msg)
+
+  // SEND_DATA terminal batch (0 chunks, total_batches = Some(1UL), batch_index = None)
+  let eof_msg : Message = {
+    connection: "conn-1",
+    query: Some(9UL),
+    body: SendData({
+      stream_id: "stream-abc",
+      types: [],
+      chunks: [],
+      total_batches: Some(1UL),
+      batch_index: None,
+    }),
+  }
+  assert_eq(decode(encode(eof_msg)), eof_msg)
+
+  // Missing chunk schema when chunks non-empty is Malformed
+  let bad_send : Message = {
+    connection: "conn-1",
+    query: None,
+    body: SendData({
+      stream_id: "stream-abc",
+      types: [],
+      chunks: [{ rows: 1, columns: [[Signed(1L)]], }],
+      total_batches: None,
+      batch_index: Some(1UL),
+    }),
+  }
+  let bad_res = Ok(encode(bad_send)) catch { e => Err(e) }
+  assert_true(bad_res is Err(Malformed(_)))
+}
