@@ -158,24 +158,141 @@ fn format_interval(months : Int32, days : Int32, micros : Int64) -> String {
 }
 
 ///|
+fn quote_escaped(text : String) -> String {
+  let sb = StringBuilder()
+  sb.write_char('\'')
+  for ch in text {
+    if ch == '\'' || ch == '\\' {
+      sb.write_char('\\')
+    }
+    sb.write_char(ch)
+  }
+  sb.write_char('\'')
+  sb.to_string()
+}
+
+///|
+fn is_ascii_whitespace(ch : Char) -> Bool {
+  match ch {
+    ' ' | '\t' | '\n' | '\r' | '\u{b}' | '\u{c}' => true
+    _ => false
+  }
+}
+
+///|
+fn format_nested_text(text : String) -> String {
+  if text == "" || text.to_lower() == "null" {
+    return quote_escaped(text)
+  }
+  let chars = text.to_array()
+  if !chars.is_empty() &&
+    (
+      is_ascii_whitespace(chars[0]) ||
+      is_ascii_whitespace(chars[chars.length() - 1])
+    ) {
+    return quote_escaped(text)
+  }
+  for ch in chars {
+    match ch {
+      ','
+      | '\''
+      | '"'
+      | '{'
+      | '}'
+      | '['
+      | ']'
+      | ':'
+      | '('
+      | ')'
+      | '='
+      | '\\'
+      | '\n'
+      | '\t'
+      | '\r'
+      | '\u{b}'
+      | '\u{c}' => return quote_escaped(text)
+      _ => ()
+    }
+  }
+  text
+}
+
+///|
+fn format_nested(typ : @codec.Type, value : @codec.Value) -> String {
+  match (typ, value) {
+    (_, Null) => "NULL"
+    (_, Boolean(value)) => value.to_string()
+    (_, Signed(value)) => value.to_string()
+    (_, Unsigned(value)) => value.to_string()
+    (_, Float(value)) => value.to_string()
+    (_, Double(value)) => value.to_string()
+    (Decimal(_, scale), Decimal(upper, lower)) =>
+      format_decimal(upper, lower, scale)
+    (_, Decimal(upper, lower)) => format_decimal(upper, lower, 0)
+    (_, Text(value)) => format_nested_text(value)
+    (_, Binary(value)) => value.to_string()
+    (_, Interval(months, days, micros)) =>
+      format_nested_text(format_interval(months, days, micros))
+    (_, List(items)) => {
+      let inner = match typ {
+        List(inner) => inner
+        _ => SqlNull
+      }
+      "[" + items.map(item => format_nested(inner, item)).join(", ") + "]"
+    }
+    (_, Struct(values)) =>
+      match typ {
+        Struct(fields) =>
+          "{" +
+          fields
+          .mapi((i, field) => {
+            let rendered = if i < values.length() {
+              format_nested(field.1, values[i])
+            } else {
+              "NULL"
+            }
+            quote_escaped(field.0) + ": " + rendered
+          })
+          .join(", ") +
+          "}"
+        _ =>
+          "{" +
+          values
+          .mapi((i, item) => {
+            quote_escaped(i.to_string()) + ": " + format_nested(SqlNull, item)
+          })
+          .join(", ") +
+          "}"
+      }
+    (_, Map(entries)) => {
+      let (key_type, val_type) : (@codec.Type, @codec.Type) = match typ {
+        Map(kt, vt) => (kt, vt)
+        _ => (SqlNull, SqlNull)
+      }
+      "{" +
+      entries
+      .map(entry => {
+        format_nested(key_type, entry.0) +
+        "=" +
+        format_nested(val_type, entry.1)
+      })
+      .join(", ") +
+      "}"
+    }
+  }
+}
+
+///|
 fn display_value(typ : @codec.Type, value : @codec.Value) -> Json {
   match (typ, value) {
     (_, Null) => Json::null()
     (_, Boolean(value)) => Json::boolean(value)
-    (_, Signed(value)) => Json::string(value.to_string())
-    (_, Unsigned(value)) => Json::string(value.to_string())
-    (_, Float(value)) => Json::string(value.to_string())
-    (_, Double(value)) => Json::string(value.to_string())
-    (Decimal(_, scale), Decimal(upper, lower)) =>
-      Json::string(format_decimal(upper, lower, scale))
-    (_, Decimal(upper, lower)) => Json::string(format_decimal(upper, lower, 0))
     (_, Text(value)) => Json::string(value)
     (_, Binary(value)) =>
       Json::array(
         value.to_array().map(byte => Json::number(byte.to_int().to_double())),
       )
-    (_, Interval(months, days, micros)) =>
-      Json::string(format_interval(months, days, micros))
+    _ => Json::string(format_nested(typ, value))
   }
 }
 

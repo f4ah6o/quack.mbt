@@ -28,15 +28,39 @@ fn wire_type(typ : @engine.LogicalType) -> @codec.Type raise ExecutionError {
     Timestamp => Timestamp
     Interval => Interval
     Null => SqlNull
+    List(inner) => List(wire_type(inner))
+    Struct(fields) => {
+      if fields.is_empty() {
+        raise Unsupported("empty STRUCT type")
+      }
+      let mapped = []
+      for field in fields {
+        mapped.push((field.name, wire_type(field.type_)))
+      }
+      Struct(mapped)
+    }
+    Map(key_type, value_type) => Map(wire_type(key_type), wire_type(value_type))
+    Tuple(_) =>
+      raise Unsupported("engine result type Tuple (\{@debug.to_string(typ)})")
     _ => raise Unsupported("engine result type \{@debug.to_string(typ)}")
   }
+}
+
+///|
+fn charge_cell(remaining : Ref[Int32]) -> Unit raise ExecutionError {
+  if remaining.val <= 0 {
+    raise Limit("inline result exceeds cell or chunk budget")
+  }
+  remaining.val -= 1
 }
 
 ///|
 fn wire_value(
   typ : @codec.Type,
   value : @engine.Scalar,
+  remaining : Ref[Int32],
 ) -> @codec.Value raise ExecutionError {
+  charge_cell(remaining)
   match (typ, value) {
     (_, Null) => Null
     (Boolean, Bool(value)) => Boolean(value)
@@ -62,6 +86,34 @@ fn wire_value(
     (Timestamp, Timestamp(value)) => Signed(value)
     (Time, Temporal(kind=TimeMicros, value~, ..)) => Signed(value)
     (Interval, Interval(iv)) => Interval(iv.months, iv.days, iv.micros)
+    (List(inner), List(items)) => {
+      let mapped = []
+      for item in items {
+        mapped.push(wire_value(inner, item, remaining))
+      }
+      List(mapped)
+    }
+    (Struct(fields), Struct(row_fields)) if row_fields.length() ==
+      fields.length() => {
+      let mapped = []
+      for i in 0..<fields.length() {
+        mapped.push(wire_value(fields[i].1, row_fields[i].1, remaining))
+      }
+      Struct(mapped)
+    }
+    (Map(key_type, value_type), Map(entries)) => {
+      let mapped = []
+      for entry in entries {
+        // MAP child row uses 1 struct wrapper slot plus key & value slots.
+        charge_cell(remaining)
+        let key = wire_value(key_type, entry.0, remaining)
+        if key == Null {
+          raise Sql("MAP key cannot be NULL")
+        }
+        mapped.push((key, wire_value(value_type, entry.1, remaining)))
+      }
+      Map(mapped)
+    }
     _ =>
       raise Unsupported(
         "engine value representation for \{@debug.to_string(typ)}",
@@ -99,20 +151,19 @@ pub fn execute(
     types.push(wire_type(typ))
   }
   let chunks = []
-  let mut cells = 0
+  let remaining : Ref[Int32] = Ref(524288)
   for chunk in output.chunks {
     if chunk.row_count == 0 {
       continue
     }
-    cells += chunk.row_count * types.length()
-    if cells > 524288 || chunks.length() >= 64 {
+    if chunks.length() >= 64 {
       raise Limit("inline result exceeds cell or chunk budget")
     }
     let columns = []
     for index, column in chunk.columns {
       let values = []
       for row in 0..<chunk.row_count {
-        values.push(wire_value(types[index], column.value_at(row)))
+        values.push(wire_value(types[index], column.value_at(row), remaining))
       }
       columns.push(values)
     }

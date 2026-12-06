@@ -142,15 +142,18 @@ fn Reader::prepared(self : Reader) -> Body raise WireError {
   let more = self.optional(3) && self.bool()
   if self.optional(4) {
     let count = self.count(max_chunks)
-    let mut budget = max_cells
+    let remaining : Ref[Int32] = Ref(max_cells)
     for _ in 0..<count {
       if !self.bool() || types.is_empty() {
         raise Malformed("missing DataChunk payload or schema")
       }
       self.field(300)
-      let (_, chunk) = self.chunk(Some(types), budget)
+      let (_, chunk) = self.chunk(
+        Some(types),
+        max_cells,
+        shared_budget=remaining,
+      )
       self.field(end_object)
-      budget -= chunk.rows * types.length()
       chunks.push(chunk)
     }
   }
@@ -189,16 +192,12 @@ fn Writer::prepared(
       raise Malformed("missing chunk schema")
     }
     self.index_field(4, result.chunks.length().to_uint64())
-    let mut budget = max_cells
+    let remaining : Ref[Int32] = Ref(max_cells)
     for chunk in result.chunks {
       self.fixed(1UL, 1)
       self.field(300)
-      self.chunk(result.types, chunk)
+      self.chunk(result.types, chunk, shared_budget=remaining)
       self.field(end_object)
-      budget -= chunk.rows * result.types.length()
-      if budget < 0 {
-        raise Limit("result exceeds cell budget")
-      }
     }
   }
   self.query_id(5, id)
@@ -286,13 +285,9 @@ pub fn encode(message : Message) -> Bytes raise WireError {
   }
   writer.field(end_object)
   if message.body is Fetched(batch) {
-    let mut budget = max_cells
+    let remaining : Ref[Int32] = Ref(max_cells)
     for chunk in batch.chunks {
-      budget -= chunk.rows * batch.types.length()
-      if budget < 0 {
-        raise Limit("batch exceeds cell budget")
-      }
-      writer.chunk(batch.types, chunk)
+      writer.chunk(batch.types, chunk, shared_budget=remaining)
     }
   }
   if writer.bytes.length() > max_message_bytes {
@@ -314,11 +309,10 @@ fn Reader::batch(self : Reader) -> Batch raise WireError {
   self.field(end_object)
   let mut schema = None
   let chunks = []
-  let mut budget = max_cells
+  let remaining : Ref[Int32] = Ref(max_cells)
   for _ in 0..<count.to_int() {
-    let (types, chunk) = self.chunk(schema, budget)
+    let (types, chunk) = self.chunk(schema, max_cells, shared_budget=remaining)
     schema = Some(types)
-    budget -= chunk.rows * types.length()
     chunks.push(chunk)
   }
   { types: schema.unwrap_or([]), chunks, index, total, }
