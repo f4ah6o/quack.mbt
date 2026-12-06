@@ -54,6 +54,11 @@ export async function loadCore(target) {
       if (status !== 0) throw new Error(`Unexpected step_exchange status ${status}`);
       return {done: true, bytes: out};
     },
+    isJobCancelled(jobId) {
+      const {status, out} = invoke(16, String(jobId));
+      if (status !== 0) throw new Error(`Unexpected is_job_cancelled status ${status}`);
+      return out.length > 0 && out[0] === 1;
+    },
     reset() { api.client_reset(); },
   };
 }
@@ -70,7 +75,16 @@ export async function serveAsync(core, request, {stepDelayMs = 0} = {}) {
   while (true) {
     const step = core.stepExchange(jobId);
     if (step.done) return {bytes: step.bytes, serverMs: performance.now() - start};
-    await new Promise(resolve => setTimeout(resolve, stepDelayMs));
+    if (stepDelayMs <= 0) {
+      await new Promise(resolve => setTimeout(resolve, 0));
+    } else {
+      let waited = 0;
+      while (waited < stepDelayMs && !core.isJobCancelled?.(jobId)) {
+        const slice = Math.min(10, stepDelayMs - waited);
+        await new Promise(resolve => setTimeout(resolve, slice));
+        waited += slice;
+      }
+    }
   }
 }
 

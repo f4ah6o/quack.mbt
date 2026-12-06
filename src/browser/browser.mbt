@@ -412,6 +412,15 @@ fn step_exchange(now_ms : Int64) -> (Int32, Bytes) raise {
 }
 
 ///|
+fn close_jobs() -> Unit {
+  for _, job in jobs {
+    job.close()
+  }
+  jobs.clear()
+  next_job_id.val = 1
+}
+
+///|
 fn operate(op : Int32, now_ms : Int64) -> Bytes raise {
   match op {
     0 => client.connect(input_text(), heartbeat=30UL)
@@ -420,11 +429,10 @@ fn operate(op : Int32, now_ms : Int64) -> Bytes raise {
     3 => client.heartbeat()
     4 => receive()
     5 => {
+      close_jobs()
       if server.val is Some(old) {
         old.close()
       }
-      jobs.clear()
-      next_job_id.val = 1
       let prefix = input_text()
       let counter = Ref(0UL)
       server.val = Some(
@@ -446,12 +454,11 @@ fn operate(op : Int32, now_ms : Int64) -> Bytes raise {
       b""
     }
     8 => {
+      close_jobs()
       if server.val is Some(instance) {
         instance.close()
       }
       server.val = None
-      jobs.clear()
-      next_job_id.val = 1
       b""
     }
     9 => client.fetch()
@@ -469,6 +476,13 @@ fn operate(op : Int32, now_ms : Int64) -> Bytes raise {
       server_stats_json(instance.stats())
     }
     15 => client.query(input_text(), inline_rows=Some(0UL))
+    16 => {
+      let job_id = parse_job_id(input_text())
+      match jobs.get(job_id) {
+        Some(job) => if job.is_cancelled() { b"\x01" } else { b"\x00" }
+        None => b"\x01"
+      }
+    }
     _ => raise UnknownOperation
   }
 }

@@ -1,5 +1,4 @@
-<<<<<<< HEAD
-import {loadCore, serve, httpExchange} from './runtime.js';
+import {loadCore, httpExchange, parseStepDelayMs} from './runtime.js';
 import {
   attachPort,
   connectTransport,
@@ -7,10 +6,6 @@ import {
   connectQMuxWsTransport,
   startTabServer,
 } from './transports.js';
-=======
-import {loadCore, httpExchange, parseStepDelayMs} from './runtime.js';
-import {attachPort, connectTransport, startTabServer} from './transports.js';
->>>>>>> 2dcee71 (host: implement steppable browser host, out-of-band cancel UI, and E2E matrix)
 
 const get = id => document.getElementById(id);
 const mode = get('mode');

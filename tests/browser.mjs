@@ -292,6 +292,33 @@ async function verifyCoreBridge(page, target) {
       }
       if (!prepInterrupted) throw new Error('Expected INTERRUPT on stepped PREPARE after cancel');
 
+      // serveAsync with large stepDelayMs=500 sleeps in short slices and wakes quickly on cancel.
+      const slicedReq = core.run(1, 'SELECT CAST(i AS INTEGER) AS v FROM range(20000) AS t(i)');
+      const slicedStart = performance.now();
+      const cancelTimer = setTimeout(() => {
+        const reply = serve(core, core.run(13));
+        if (reply.bytes[2] !== 10) {
+          throw new Error(`Expected SUCCESS(10) on sliced cancel, got ${reply.bytes[2]}`);
+        }
+      }, 15);
+      let slicedResp;
+      try {
+        slicedResp = await serveAsync(core, slicedReq, {stepDelayMs: 500});
+      } finally {
+        clearTimeout(cancelTimer);
+      }
+      const slicedElapsed = performance.now() - slicedStart;
+      if (slicedElapsed >= 250) {
+        throw new Error(`Expected sliced serveAsync cancel < 250ms, took ${slicedElapsed.toFixed(1)}ms`);
+      }
+      let slicedInterrupted = false;
+      try {
+        core.run(4, slicedResp.bytes);
+      } catch (err) {
+        slicedInterrupted = err.kind === 'INTERRUPT' && err.connected === true;
+      }
+      if (!slicedInterrupted) throw new Error('Expected INTERRUPT on sliced serveAsync cancel');
+
       // op 14: server_stats JSON exposes expected counters.
       const stats = core.run(14);
       const expectedKeys = [
@@ -311,7 +338,7 @@ async function verifyCoreBridge(page, target) {
           throw new Error(`Missing or non-numeric server stat: ${key}=${stats[key]}`);
         }
       }
-      if (stats.cancelled_queries !== 2 || stats.active_streams !== 0 || stats.buffered_bytes !== 0) {
+      if (stats.cancelled_queries !== 3 || stats.active_streams !== 0 || stats.buffered_bytes !== 0) {
         throw new Error(`Unexpected stats after cancels: ${JSON.stringify(stats)}`);
       }
       return stats;
@@ -320,7 +347,7 @@ async function verifyCoreBridge(page, target) {
       core.reset();
     }
   }, target);
-  assert.equal(report.cancelled_queries, 2);
+  assert.equal(report.cancelled_queries, 3);
   assert.equal(report.active_streams, 0);
   assert.equal(report.buffered_bytes, 0);
 }
