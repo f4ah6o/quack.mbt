@@ -209,9 +209,272 @@ async fn main {
         }
         println(@debug.to_string(result))
       })
+    [_, "query-ws", ws_url, sql] => {
+      let ws = @native_http.WsClient::connect(ws_url)
+      defer ws.close()
+      let client = @client.Client::new()
+      ignore(client.receive(ws.exchange(client.connect(token))))
+      let initial = client.receive(ws.exchange(client.query(sql))).unwrap()
+      let mut more = initial.more
+      while more {
+        let batch = client.receive(ws.exchange(client.fetch())).unwrap()
+        for chunk in batch.chunks {
+          initial.chunks.push(chunk)
+        }
+        more = batch.more
+      }
+      ignore(client.receive(ws.exchange(client.disconnect())))
+      println(@debug.to_string({ ..initial, more: false, }))
+    }
+    [_, "query-qmux", ws_url, sql] => {
+      let qmux = @native_http.QMuxWsClient::connect(ws_url)
+      defer qmux.close()
+      let sid = qmux.open_stream()
+      let client = @client.Client::new()
+      ignore(
+        client.receive(qmux.exchange_on_stream(sid, client.connect(token))),
+      )
+      let initial = client
+        .receive(qmux.exchange_on_stream(sid, client.query(sql)))
+        .unwrap()
+      let mut more = initial.more
+      while more {
+        let batch = client
+          .receive(qmux.exchange_on_stream(sid, client.fetch()))
+          .unwrap()
+        for chunk in batch.chunks {
+          initial.chunks.push(chunk)
+        }
+        more = batch.more
+      }
+      ignore(client.receive(qmux.exchange_on_stream(sid, client.disconnect())))
+      qmux.close_stream(sid)
+      println(@debug.to_string({ ..initial, more: false, }))
+    }
+    [_, "bench", layer, workload, address, raw_iters] => {
+      let iters = @string.parse_int(raw_iters, radix=10)
+      run_bench(layer, workload, address, token, iters)
+    }
     _ =>
       fail(
-        "Usage: native_cli serve 127.0.0.1:9494 | query [--inline-rows N] http://host:port SQL | query-cancel http://host:port SQL FOLLOWUP_SQL | query-retry http://host:port SQL",
+        "Usage: native_cli serve 127.0.0.1:9494 | query [--inline-rows N] http://host:port SQL | query-ws ws://host:port/quack/ws SQL | query-qmux ws://host:port/quack/qmux SQL | query-cancel ... | query-retry ... | bench LAYER WORKLOAD ADDR ITERS",
       )
   }
+}
+
+///|
+fn bench_sql(workload : String) -> (String, UInt64?) {
+  match workload {
+    "scalar" => ("SELECT 42 AS answer", None)
+    "columnar" => ("SELECT i FROM range(4096) AS t(i)", Some(4096UL))
+    "backpressure" => ("SELECT i FROM range(8192) AS t(i)", Some(8192UL))
+    _ => ("SELECT 42 AS answer", None)
+  }
+}
+
+///|
+async fn run_bench(
+  layer : String,
+  workload : String,
+  address : String,
+  token : String,
+  iters : Int32,
+) -> Unit {
+  let (sql, inline_rows) = bench_sql(workload)
+  let mut payload_tx = 0L
+  let mut payload_rx = 0L
+  let mut wire_tx = 0L
+  let mut wire_rx = 0L
+  let mut window_updates = 0
+  let mut stalls = 0
+  let mut peak_buf = 0
+  let mut total_rows = 0
+  let start_ms = @async.now()
+  match layer {
+    "memory" => {
+      let server = @server.Server::new(token, () => {
+        "0123456789abcdef0123456789abcdef0123456789abcdef"
+      })
+      defer server.close()
+      let client = @client.Client::new()
+      ignore(client.receive(server.exchange(client.connect(token), 0L)))
+      for i in 0..<iters {
+        let req = client.query(sql, inline_rows~)
+        let resp = server.exchange(req, i.to_int64() + 1L)
+        payload_tx += req.length().to_int64()
+        payload_rx += resp.length().to_int64()
+        wire_tx += req.length().to_int64()
+        wire_rx += resp.length().to_int64()
+        let res = client.receive(resp).unwrap()
+        for chunk in res.chunks {
+          total_rows += chunk.rows
+        }
+        let mut more = res.more
+        while more {
+          let freq = client.fetch()
+          let fresp = server.exchange(freq, i.to_int64() + 1L)
+          payload_tx += freq.length().to_int64()
+          payload_rx += fresp.length().to_int64()
+          wire_tx += freq.length().to_int64()
+          wire_rx += fresp.length().to_int64()
+          let batch = client.receive(fresp).unwrap()
+          for chunk in batch.chunks {
+            total_rows += chunk.rows
+          }
+          more = batch.more
+        }
+      }
+      ignore(client.receive(server.exchange(client.disconnect(), 999L)))
+    }
+    "http" => {
+      let origin = "http://\{address}"
+      let client = @client.Client::new()
+      ignore(
+        client.receive(@native_http.exchange(origin, client.connect(token))),
+      )
+      for _ in 0..<iters {
+        let req = client.query(sql, inline_rows~)
+        let resp = @native_http.exchange(origin, req)
+        payload_tx += req.length().to_int64()
+        payload_rx += resp.length().to_int64()
+        // HTTP/1.1 request + response header overhead (~175 B req + ~230 B resp)
+        wire_tx += req.length().to_int64() + 175L
+        wire_rx += resp.length().to_int64() + 230L
+        let res = client.receive(resp).unwrap()
+        for chunk in res.chunks {
+          total_rows += chunk.rows
+        }
+        let mut more = res.more
+        while more {
+          let freq = client.fetch()
+          let fresp = @native_http.exchange(origin, freq)
+          payload_tx += freq.length().to_int64()
+          payload_rx += fresp.length().to_int64()
+          wire_tx += freq.length().to_int64() + 175L
+          wire_rx += fresp.length().to_int64() + 230L
+          let batch = client.receive(fresp).unwrap()
+          for chunk in batch.chunks {
+            total_rows += chunk.rows
+          }
+          more = batch.more
+        }
+      }
+      ignore(client.receive(@native_http.exchange(origin, client.disconnect())))
+    }
+    "ws" => {
+      let ws = @native_http.WsClient::connect("ws://\{address}/quack/ws")
+      defer ws.close()
+      let client = @client.Client::new()
+      ignore(client.receive(ws.exchange(client.connect(token))))
+      for _ in 0..<iters {
+        let req = client.query(sql, inline_rows~)
+        let resp = ws.exchange(req)
+        payload_tx += req.length().to_int64()
+        payload_rx += resp.length().to_int64()
+        let req_hdr = if req.length() <= 125 {
+          6L
+        } else if req.length() <= 65535 {
+          8L
+        } else {
+          14L
+        }
+        let resp_hdr = if resp.length() <= 125 {
+          2L
+        } else if resp.length() <= 65535 {
+          4L
+        } else {
+          10L
+        }
+        wire_tx += req.length().to_int64() + req_hdr
+        wire_rx += resp.length().to_int64() + resp_hdr
+        let res = client.receive(resp).unwrap()
+        for chunk in res.chunks {
+          total_rows += chunk.rows
+        }
+        let mut more = res.more
+        while more {
+          let freq = client.fetch()
+          let fresp = ws.exchange(freq)
+          payload_tx += freq.length().to_int64()
+          payload_rx += fresp.length().to_int64()
+          let fhdr = if fresp.length() <= 125 {
+            2L
+          } else if fresp.length() <= 65535 {
+            4L
+          } else {
+            10L
+          }
+          wire_tx += freq.length().to_int64() + 6L
+          wire_rx += fresp.length().to_int64() + fhdr
+          let batch = client.receive(fresp).unwrap()
+          for chunk in batch.chunks {
+            total_rows += chunk.rows
+          }
+          more = batch.more
+        }
+      }
+      ignore(client.receive(ws.exchange(client.disconnect())))
+    }
+    "qmux" => {
+      let bounded = workload == "backpressure"
+      let path = if bounded { "/quack/qmux-bounded" } else { "/quack/qmux" }
+      let config : @transport.QMuxConfig = if bounded {
+        {
+          initial_window: 4096,
+          max_frame_payload: 2048,
+          max_streams: 64,
+          max_buffered_bytes: 262144,
+          auto_window: true,
+        }
+      } else {
+        @transport.QMuxConfig::default()
+      }
+      let qmux = @native_http.QMuxWsClient::connect(
+        "ws://\{address}\{path}",
+        config~,
+      )
+      defer qmux.close()
+      let sid = qmux.open_stream()
+      let client = @client.Client::new()
+      ignore(
+        client.receive(qmux.exchange_on_stream(sid, client.connect(token))),
+      )
+      for _ in 0..<iters {
+        let req = client.query(sql, inline_rows~)
+        let resp = qmux.exchange_on_stream(sid, req)
+        payload_tx += req.length().to_int64()
+        payload_rx += resp.length().to_int64()
+        let res = client.receive(resp).unwrap()
+        for chunk in res.chunks {
+          total_rows += chunk.rows
+        }
+        let mut more = res.more
+        while more {
+          let freq = client.fetch()
+          let fresp = qmux.exchange_on_stream(sid, freq)
+          payload_tx += freq.length().to_int64()
+          payload_rx += fresp.length().to_int64()
+          let batch = client.receive(fresp).unwrap()
+          for chunk in batch.chunks {
+            total_rows += chunk.rows
+          }
+          more = batch.more
+        }
+      }
+      ignore(client.receive(qmux.exchange_on_stream(sid, client.disconnect())))
+      qmux.close_stream(sid)
+      let st = qmux.stats()
+      // Add per-WS-frame header overhead (6 B client->server masked, 4 B server->client unmasked)
+      wire_tx = st.wire_bytes_sent + st.frames_sent.to_int64() * 6L
+      wire_rx = st.wire_bytes_received + st.frames_received.to_int64() * 4L
+      window_updates = st.window_updates_sent + st.window_updates_received
+      stalls = st.backpressure_stalls
+      peak_buf = st.peak_buffered_bytes
+    }
+    _ => fail("unknown bench layer: \{layer}")
+  }
+  let elapsed_ms = @async.now() - start_ms
+  println(
+    "{\"layer\":\"\{layer}\",\"workload\":\"\{workload}\",\"iters\":\{iters},\"elapsed_ms\":\{elapsed_ms},\"payload_tx\":\{payload_tx},\"payload_rx\":\{payload_rx},\"wire_tx\":\{wire_tx},\"wire_rx\":\{wire_rx},\"window_updates\":\{window_updates},\"stalls\":\{stalls},\"peak_buf\":\{peak_buf},\"total_rows\":\{total_rows}}",
+  )
 }

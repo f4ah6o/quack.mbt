@@ -101,6 +101,24 @@ pub async fn serve(
     })
     listener.run_forever(
       (request, reader, conn) => {
+        if request.path == "/quack/ws" && request.meth is Get {
+          serve_ws_connection(request, conn, exchange_bytes)
+          return
+        }
+        if request.path == "/quack/qmux" && request.meth is Get {
+          serve_qmux_connection(request, conn, exchange_bytes)
+          return
+        }
+        if request.path == "/quack/qmux-bounded" && request.meth is Get {
+          serve_qmux_connection(request, conn, exchange_bytes, config={
+            initial_window: 4096,
+            max_frame_payload: 2048,
+            max_streams: 64,
+            max_buffered_bytes: 262144,
+            auto_window: true,
+          })
+          return
+        }
         @async.with_timeout(8000, () => {
           if request.path == "/" && request.meth is Get {
             answer(

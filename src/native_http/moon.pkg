@@ -1,9 +1,11 @@
 import {
   "f4ah6o/quack/codec",
+  "f4ah6o/quack/transport",
   "moonbitlang/async",
   "moonbitlang/async/http",
   "moonbitlang/async/io",
   "moonbitlang/async/socket",
+  "moonbitlang/async/websocket",
 }
 
 supported_targets = "+native"

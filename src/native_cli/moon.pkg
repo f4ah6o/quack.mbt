@@ -2,6 +2,7 @@ import {
   "f4ah6o/quack/client",
   "f4ah6o/quack/codec",
   "f4ah6o/quack/server",
+  "f4ah6o/quack/transport",
   "f4ah6o/quack/native_http",
   "moonbitlang/async",
   "moonbitlang/async/fs",
