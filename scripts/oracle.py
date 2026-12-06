@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -14,7 +15,7 @@ import time
 import urllib.error
 import urllib.request
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
@@ -2704,12 +2705,1013 @@ def scenario_from_wire_moonbit_nested(moonbit_cli: str, out_dir: Path, env: dict
     )
 
 
+# ---------------------------------------------------------------------------
+# Issue #3 PR 3: DICTIONARY_VECTOR (3) and SEQUENCE_VECTOR (4)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class VectorCase:
+    id: str
+    sql: str
+    names: list[str]
+    wire_types: list[qw.LogicalType]
+    duckdb_typeofs: list[str]
+    expected_columns: list[list[Any]]
+    rows: int
+    expected_duckdb_sql: str | None = None
+    expected_encodings: tuple[int, ...] = ()
+    inline_rows: int | None = None
+    vector_spec: qw.VectorSpec | None = None
+    use_fetch: bool = False
+    chunk0: bool = False
+
+
+def _trace_encodings(records: list[dict[str, Any]]) -> list[int]:
+    seen: set[int] = set()
+    for rec in records:
+        for enc in rec.get("vector_encodings", ()):
+            seen.add(int(enc))
+    return sorted(seen)
+
+
+def _trace_prepare_segments(records: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    prep_idxs = [
+        idx
+        for idx, rec in enumerate(records)
+        if rec.get("request_tag") == qw.MSG_PREPARE_REQUEST
+        and rec.get("response_tag") == qw.MSG_PREPARE_RESPONSE
+    ]
+    segments: list[list[dict[str, Any]]] = []
+    for pos, start in enumerate(prep_idxs):
+        end = prep_idxs[pos + 1] if pos + 1 < len(prep_idxs) else len(records)
+        segments.append(records[start:end])
+    return segments
+
+
+def _assert_duckdb_vector_query(
+    duckdb_cli: str,
+    port: int,
+    query_arg: str,
+    case: VectorCase,
+) -> None:
+    esc_q = query_arg.replace("'", "''")
+    desc_out = run(
+        duckdb_cli,
+        f"LOAD quack; DESCRIBE SELECT * FROM quack_query('quack:127.0.0.1:{port}', '{esc_q}', token = '{TOKEN}');",
+    )
+    got_schema = [(line.split("|")[0], line.split("|")[1]) for line in desc_out.splitlines() if line]
+    expected_schema = list(zip(case.names, case.duckdb_typeofs))
+    assert got_schema == expected_schema, f"{case.id} DESCRIBE {got_schema!r} != {expected_schema!r}"
+
+    if case.rows == 0:
+        cnt = run(
+            duckdb_cli,
+            f"LOAD quack; SELECT count(*) FROM quack_query('quack:127.0.0.1:{port}', '{esc_q}', token = '{TOKEN}');",
+        )
+        assert cnt == "0", f"{case.id} expected 0 rows, got {cnt!r}"
+        return
+
+    assert case.expected_duckdb_sql is not None, f"{case.id} missing expected_duckdb_sql"
+    quoted_names = [f'"{n}"' for n in case.names]
+    checks = []
+    for n, qn, dtype in zip(case.names, quoted_names, case.duckdb_typeofs):
+        esc_t = dtype.replace("'", "''")
+        checks.append(
+            f"typeof(got.{qn}) = '{esc_t}' AND got.{qn} IS NOT DISTINCT FROM expected.{qn}"
+        )
+    sql = (
+        "LOAD quack;\n"
+        "WITH got AS (\n"
+        f"  SELECT row_number() OVER () - 1 AS __idx, {', '.join(quoted_names)}\n"
+        f"  FROM quack_query('quack:127.0.0.1:{port}', '{esc_q}', token = '{TOKEN}')\n"
+        "),\n"
+        "expected AS (\n"
+        f"  SELECT row_number() OVER () - 1 AS __idx, {', '.join(quoted_names)}\n"
+        f"  FROM ({case.expected_duckdb_sql})\n"
+        ")\n"
+        "SELECT count(*),\n"
+        f"       count(*) FILTER (WHERE {' AND '.join(checks)})\n"
+        "FROM got FULL OUTER JOIN expected USING (__idx);"
+    )
+    diff_out = run(duckdb_cli, sql)
+    assert diff_out == f"{case.rows}|{case.rows}", f"{case.id} mismatch: {diff_out!r}"
+
+
+def _duckdb_live_vector_cases() -> tuple[VectorCase, ...]:
+    seq_2048_neg = list(range(5000, 5000 - 2048 * 3, -3))
+    seq_small_neg = list(range(100, -100, -3))
+    seq_big_neg = list(range(10000, -10000, -3))
+    return (
+        VectorCase(
+            id="duckdb_seq_range_2048",
+            sql="SELECT i FROM range(2048) AS t(i)",
+            names=["i"],
+            wire_types=[qw.TYPE_BIGINT],
+            duckdb_typeofs=["BIGINT"],
+            expected_columns=[list(range(2048))],
+            rows=2048,
+            expected_encodings=(qw.VECTOR_SEQUENCE,),
+        ),
+        VectorCase(
+            id="duckdb_seq_neg_step_2048",
+            sql="SELECT i FROM range(5000, 5000 - 2048 * 3, -3) AS t(i)",
+            names=["i"],
+            wire_types=[qw.TYPE_BIGINT],
+            duckdb_typeofs=["BIGINT"],
+            expected_columns=[seq_2048_neg],
+            rows=2048,
+            expected_encodings=(qw.VECTOR_SEQUENCE,),
+        ),
+        VectorCase(
+            id="duckdb_seq_neg_step_small",
+            sql="SELECT i FROM range(100, -100, -3) AS t(i)",
+            names=["i"],
+            wire_types=[qw.TYPE_BIGINT],
+            duckdb_typeofs=["BIGINT"],
+            expected_columns=[seq_small_neg],
+            rows=len(seq_small_neg),
+        ),
+        VectorCase(
+            id="duckdb_seq_neg_step_fetch",
+            sql="SELECT i FROM range(10000, -10000, -3) AS t(i)",
+            names=["i"],
+            wire_types=[qw.TYPE_BIGINT],
+            duckdb_typeofs=["BIGINT"],
+            expected_columns=[seq_big_neg],
+            rows=len(seq_big_neg),
+            expected_encodings=(qw.VECTOR_SEQUENCE,),
+            inline_rows=0,
+        ),
+        VectorCase(
+            id="duckdb_seq_dict_multibatch",
+            sql="SELECT i, (['alpha', NULL, 'gamma'])[1 + (abs(i) % 3)] AS s FROM range(10000, -10000, -3) AS t(i)",
+            names=["i", "s"],
+            wire_types=[qw.TYPE_BIGINT, qw.TYPE_VARCHAR],
+            duckdb_typeofs=["BIGINT", "VARCHAR"],
+            expected_columns=[seq_big_neg, [["alpha", None, "gamma"][abs(x) % 3] for x in seq_big_neg]],
+            rows=len(seq_big_neg),
+            expected_encodings=(qw.VECTOR_SEQUENCE, qw.VECTOR_DICTIONARY),
+            inline_rows=0,
+            use_fetch=True,
+        ),
+        VectorCase(
+            id="duckdb_dict_varchar",
+            sql="SELECT (['alpha', NULL, 'gamma'])[1 + (i % 3)] AS s FROM range(2048) AS t(i)",
+            names=["s"],
+            wire_types=[qw.TYPE_VARCHAR],
+            duckdb_typeofs=["VARCHAR"],
+            expected_columns=[[["alpha", None, "gamma"][i % 3] for i in range(2048)]],
+            rows=2048,
+            expected_encodings=(qw.VECTOR_DICTIONARY,),
+        ),
+        VectorCase(
+            id="duckdb_dict_varchar_fetch",
+            sql="SELECT (['alpha', NULL, 'gamma'])[1 + (i % 3)] AS s FROM range(5000) AS t(i)",
+            names=["s"],
+            wire_types=[qw.TYPE_VARCHAR],
+            duckdb_typeofs=["VARCHAR"],
+            expected_columns=[[["alpha", None, "gamma"][i % 3] for i in range(5000)]],
+            rows=5000,
+            expected_encodings=(qw.VECTOR_DICTIONARY,),
+            inline_rows=0,
+            use_fetch=True,
+        ),
+        VectorCase(
+            id="duckdb_dict_integer",
+            sql="SELECT ([10, NULL, 30])[1 + (i % 3)] AS v FROM range(2048) AS t(i)",
+            names=["v"],
+            wire_types=[qw.TYPE_INTEGER],
+            duckdb_typeofs=["INTEGER"],
+            expected_columns=[[[10, None, 30][i % 3] for i in range(2048)]],
+            rows=2048,
+            expected_encodings=(qw.VECTOR_DICTIONARY,),
+        ),
+        VectorCase(
+            id="duckdb_dict_decimal",
+            sql="SELECT ([CAST('12.34' AS DECIMAL(38,18)), NULL, CAST('-99.01' AS DECIMAL(38,18))])[1 + (i % 3)] AS d FROM range(2048) AS t(i)",
+            names=["d"],
+            wire_types=[qw.DecimalType(38, 18)],
+            duckdb_typeofs=["DECIMAL(38,18)"],
+            expected_columns=[[[12340000000000000000, None, -99010000000000000000][i % 3] for i in range(2048)]],
+            rows=2048,
+            expected_encodings=(qw.VECTOR_DICTIONARY,),
+        ),
+        VectorCase(
+            id="duckdb_dict_interval",
+            sql="SELECT ([INTERVAL '1 day', NULL, INTERVAL '-2 hours'])[1 + (i % 3)] AS iv FROM range(2048) AS t(i)",
+            names=["iv"],
+            wire_types=[qw.TYPE_INTERVAL],
+            duckdb_typeofs=["INTERVAL"],
+            expected_columns=[
+                [[qw.IntervalValue(0, 1, 0), None, qw.IntervalValue(0, 0, -7200000000)][i % 3] for i in range(2048)]
+            ],
+            rows=2048,
+            expected_encodings=(qw.VECTOR_DICTIONARY,),
+        ),
+        VectorCase(
+            id="duckdb_dict_list",
+            sql="SELECT ([[1, 2], NULL, [3]])[1 + (i % 3)] AS xs FROM range(2048) AS t(i)",
+            names=["xs"],
+            wire_types=[qw.ListType(qw.TYPE_INTEGER)],
+            duckdb_typeofs=["INTEGER[]"],
+            expected_columns=[[[[1, 2], None, [3]][i % 3] for i in range(2048)]],
+            rows=2048,
+            expected_encodings=(qw.VECTOR_DICTIONARY,),
+        ),
+        VectorCase(
+            id="duckdb_dict_map",
+            sql="SELECT ([MAP(['k'], [1]), NULL, MAP(['m'], [2])])[1 + (i % 3)] AS mp FROM range(2048) AS t(i)",
+            names=["mp"],
+            wire_types=[qw.MapType(qw.TYPE_VARCHAR, qw.TYPE_INTEGER)],
+            duckdb_typeofs=["MAP(VARCHAR, INTEGER)"],
+            expected_columns=[[[[("k", 1)], None, [("m", 2)]][i % 3] for i in range(2048)]],
+            rows=2048,
+            expected_encodings=(qw.VECTOR_DICTIONARY,),
+        ),
+        VectorCase(
+            id="duckdb_dict_struct_children",
+            sql="SELECT {'a': ([1, NULL, 3])[1 + (i % 3)], 'b': (['x', 'y', NULL])[1 + (i % 3)]} AS st FROM range(2048) AS t(i)",
+            names=["st"],
+            wire_types=[qw.StructType((("a", qw.TYPE_INTEGER), ("b", qw.TYPE_VARCHAR)))],
+            duckdb_typeofs=["STRUCT(a INTEGER, b VARCHAR)"],
+            expected_columns=[[{"a": [1, None, 3][i % 3], "b": ["x", "y", None][i % 3]} for i in range(2048)]],
+            rows=2048,
+            expected_encodings=(qw.VECTOR_DICTIONARY,),
+        ),
+    )
+
+
+def _moonbit_live_vector_cases() -> tuple[VectorCase, ...]:
+    seq_tiny_pos = list(range(-50, 50, 1))
+    seq_tiny_neg = list(range(100, -100, -3))
+    seq_small_neg = list(range(1000, -1000, -3))
+    seq_big_neg = list(range(10000, -10000, -3))
+    return (
+        VectorCase(
+            id="moonbit_seq_tinyint_pos",
+            sql="SELECT CAST(i AS TINYINT) AS n FROM range(-50, 50, 1) AS t(i)",
+            names=["n"],
+            wire_types=[qw.TYPE_TINYINT],
+            duckdb_typeofs=["TINYINT"],
+            expected_columns=[seq_tiny_pos],
+            rows=len(seq_tiny_pos),
+            expected_duckdb_sql="SELECT CAST(i AS TINYINT) AS n FROM range(-50, 50, 1) AS t(i)",
+            expected_encodings=(qw.VECTOR_SEQUENCE,),
+        ),
+        VectorCase(
+            id="moonbit_seq_tinyint_neg",
+            sql="SELECT CAST(i AS TINYINT) AS n FROM range(100, -100, -3) AS t(i)",
+            names=["n"],
+            wire_types=[qw.TYPE_TINYINT],
+            duckdb_typeofs=["TINYINT"],
+            expected_columns=[seq_tiny_neg],
+            rows=len(seq_tiny_neg),
+            expected_duckdb_sql="SELECT CAST(i AS TINYINT) AS n FROM range(100, -100, -3) AS t(i)",
+            expected_encodings=(qw.VECTOR_SEQUENCE,),
+        ),
+        VectorCase(
+            id="moonbit_seq_smallint_neg",
+            sql="SELECT CAST(i AS SMALLINT) AS n FROM range(1000, -1000, -3) AS t(i)",
+            names=["n"],
+            wire_types=[qw.TYPE_SMALLINT],
+            duckdb_typeofs=["SMALLINT"],
+            expected_columns=[seq_small_neg],
+            rows=len(seq_small_neg),
+            expected_duckdb_sql="SELECT CAST(i AS SMALLINT) AS n FROM range(1000, -1000, -3) AS t(i)",
+            expected_encodings=(qw.VECTOR_SEQUENCE,),
+        ),
+        VectorCase(
+            id="moonbit_seq_integer_2048",
+            sql="SELECT CAST(i AS INTEGER) AS n FROM range(2048) AS t(i)",
+            names=["n"],
+            wire_types=[qw.TYPE_INTEGER],
+            duckdb_typeofs=["INTEGER"],
+            expected_columns=[list(range(2048))],
+            rows=2048,
+            expected_duckdb_sql="SELECT CAST(i AS INTEGER) AS n FROM range(2048) AS t(i)",
+            expected_encodings=(qw.VECTOR_SEQUENCE,),
+        ),
+        VectorCase(
+            id="moonbit_seq_bigint_neg_fetch",
+            sql="SELECT i AS n FROM range(10000, -10000, -3) AS t(i)",
+            names=["n"],
+            wire_types=[qw.TYPE_BIGINT],
+            duckdb_typeofs=["BIGINT"],
+            expected_columns=[seq_big_neg],
+            rows=len(seq_big_neg),
+            expected_duckdb_sql="SELECT i AS n FROM range(10000, -10000, -3) AS t(i)",
+            expected_encodings=(qw.VECTOR_SEQUENCE,),
+            use_fetch=True,
+        ),
+        VectorCase(
+            id="moonbit_dict_varchar",
+            sql="SELECT CASE WHEN i % 3 = 0 THEN 'alpha_dict_entry' WHEN i % 3 = 1 THEN 'beta_dict_entry' ELSE NULL::VARCHAR END AS s FROM range(300) AS t(i)",
+            names=["s"],
+            wire_types=[qw.TYPE_VARCHAR],
+            duckdb_typeofs=["VARCHAR"],
+            expected_columns=[[["alpha_dict_entry", "beta_dict_entry", None][i % 3] for i in range(300)]],
+            rows=300,
+            expected_duckdb_sql="SELECT CASE WHEN i % 3 = 0 THEN 'alpha_dict_entry' WHEN i % 3 = 1 THEN 'beta_dict_entry' ELSE NULL::VARCHAR END AS s FROM range(300) AS t(i)",
+            expected_encodings=(qw.VECTOR_DICTIONARY,),
+        ),
+        VectorCase(
+            id="moonbit_dict_varchar_fetch",
+            sql="SELECT CASE WHEN i % 3 = 0 THEN 'alpha_dict_entry' WHEN i % 3 = 1 THEN 'beta_dict_entry' ELSE NULL::VARCHAR END AS s FROM range(5000) AS t(i)",
+            names=["s"],
+            wire_types=[qw.TYPE_VARCHAR],
+            duckdb_typeofs=["VARCHAR"],
+            expected_columns=[[["alpha_dict_entry", "beta_dict_entry", None][i % 3] for i in range(5000)]],
+            rows=5000,
+            expected_duckdb_sql="SELECT CASE WHEN i % 3 = 0 THEN 'alpha_dict_entry' WHEN i % 3 = 1 THEN 'beta_dict_entry' ELSE NULL::VARCHAR END AS s FROM range(5000) AS t(i)",
+            expected_encodings=(qw.VECTOR_DICTIONARY,),
+            use_fetch=True,
+        ),
+        VectorCase(
+            id="moonbit_dict_decimal",
+            sql="SELECT CASE WHEN i % 3 = 0 THEN CAST('-12345678901234567890.123456789012345678' AS DECIMAL(38,18)) WHEN i % 3 = 1 THEN CAST('9876543210.012345678901234567' AS DECIMAL(38,18)) ELSE NULL::DECIMAL(38,18) END AS d FROM range(300) AS t(i)",
+            names=["d"],
+            wire_types=[qw.DecimalType(38, 18)],
+            duckdb_typeofs=["DECIMAL(38,18)"],
+            expected_columns=[
+                [
+                    [-12345678901234567890123456789012345678, 9876543210012345678901234567, None][i % 3]
+                    for i in range(300)
+                ]
+            ],
+            rows=300,
+            expected_duckdb_sql="SELECT CASE WHEN i % 3 = 0 THEN CAST('-12345678901234567890.123456789012345678' AS DECIMAL(38,18)) WHEN i % 3 = 1 THEN CAST('9876543210.012345678901234567' AS DECIMAL(38,18)) ELSE NULL::DECIMAL(38,18) END AS d FROM range(300) AS t(i)",
+            expected_encodings=(qw.VECTOR_DICTIONARY,),
+        ),
+        VectorCase(
+            id="moonbit_dict_interval",
+            sql="SELECT CASE WHEN i % 3 = 0 THEN INTERVAL '1 year 2 months 3 days 04:05:06.000007' WHEN i % 3 = 1 THEN INTERVAL '-2 months -5 days -123456 microseconds' ELSE NULL::INTERVAL END AS iv FROM range(300) AS t(i)",
+            names=["iv"],
+            wire_types=[qw.TYPE_INTERVAL],
+            duckdb_typeofs=["INTERVAL"],
+            expected_columns=[
+                [
+                    [qw.IntervalValue(14, 3, 14706000007), qw.IntervalValue(-2, -5, -123456), None][i % 3]
+                    for i in range(300)
+                ]
+            ],
+            rows=300,
+            expected_duckdb_sql="SELECT CASE WHEN i % 3 = 0 THEN INTERVAL '1 year 2 months 3 days 04:05:06.000007' WHEN i % 3 = 1 THEN INTERVAL '-2 months -5 days -123456 microseconds' ELSE NULL::INTERVAL END AS iv FROM range(300) AS t(i)",
+            expected_encodings=(qw.VECTOR_DICTIONARY,),
+        ),
+        VectorCase(
+            id="moonbit_dict_list",
+            sql="SELECT CASE WHEN i % 3 = 0 THEN [1, NULL::INTEGER, 3] WHEN i % 3 = 1 THEN [4, 5] ELSE NULL::INTEGER[] END AS xs FROM range(300) AS t(i)",
+            names=["xs"],
+            wire_types=[qw.ListType(qw.TYPE_INTEGER)],
+            duckdb_typeofs=["INTEGER[]"],
+            expected_columns=[[[[1, None, 3], [4, 5], None][i % 3] for i in range(300)]],
+            rows=300,
+            expected_duckdb_sql="SELECT CASE WHEN i % 3 = 0 THEN [1, NULL::INTEGER, 3] WHEN i % 3 = 1 THEN [4, 5] ELSE NULL::INTEGER[] END AS xs FROM range(300) AS t(i)",
+            expected_encodings=(qw.VECTOR_DICTIONARY,),
+        ),
+        VectorCase(
+            id="moonbit_dict_struct",
+            sql="SELECT CASE WHEN i % 3 = 0 THEN {'a': 1, 'b': 'alpha_dict'} WHEN i % 3 = 1 THEN {'a': NULL::INTEGER, 'b': 'beta_dict'} ELSE NULL::STRUCT(a INTEGER, b VARCHAR) END AS st FROM range(300) AS t(i)",
+            names=["st"],
+            wire_types=[qw.StructType((("a", qw.TYPE_INTEGER), ("b", qw.TYPE_VARCHAR)))],
+            duckdb_typeofs=["STRUCT(a INTEGER, b VARCHAR)"],
+            expected_columns=[
+                [
+                    [{"a": 1, "b": "alpha_dict"}, {"a": None, "b": "beta_dict"}, None][i % 3]
+                    for i in range(300)
+                ]
+            ],
+            rows=300,
+            expected_duckdb_sql="SELECT CASE WHEN i % 3 = 0 THEN {'a': 1, 'b': 'alpha_dict'} WHEN i % 3 = 1 THEN {'a': NULL::INTEGER, 'b': 'beta_dict'} ELSE NULL::STRUCT(a INTEGER, b VARCHAR) END AS st FROM range(300) AS t(i)",
+            expected_encodings=(qw.VECTOR_DICTIONARY,),
+        ),
+        VectorCase(
+            id="moonbit_dict_map",
+            sql="SELECT CASE WHEN i % 3 = 0 THEN MAP(['k1', 'k2'], [10, NULL::INTEGER]) WHEN i % 3 = 1 THEN MAP(['k3'], [30]) ELSE NULL::MAP(VARCHAR, INTEGER) END AS mp FROM range(300) AS t(i)",
+            names=["mp"],
+            wire_types=[qw.MapType(qw.TYPE_VARCHAR, qw.TYPE_INTEGER)],
+            duckdb_typeofs=["MAP(VARCHAR, INTEGER)"],
+            expected_columns=[[[[("k1", 10), ("k2", None)], [("k3", 30)], None][i % 3] for i in range(300)]],
+            rows=300,
+            expected_duckdb_sql="SELECT CASE WHEN i % 3 = 0 THEN MAP(['k1', 'k2'], [10, NULL::INTEGER]) WHEN i % 3 = 1 THEN MAP(['k3'], [30]) ELSE NULL::MAP(VARCHAR, INTEGER) END AS mp FROM range(300) AS t(i)",
+            expected_encodings=(qw.VECTOR_DICTIONARY,),
+        ),
+    )
+
+
+def _wire_vector_server_cases() -> dict[str, VectorCase]:
+    def seq_case(
+        cid: str,
+        wtype: qw.LogicalType,
+        dtype: str,
+        start: int,
+        inc: int,
+        rows: int,
+        expected_sql: str | None,
+        *,
+        use_fetch: bool = False,
+    ) -> VectorCase:
+        vals = [start + i * inc for i in range(rows)]
+        return VectorCase(
+            id=cid,
+            sql=f"wire:{cid}",
+            names=["v"],
+            wire_types=[wtype],
+            duckdb_typeofs=[dtype],
+            expected_columns=[vals],
+            rows=rows,
+            expected_duckdb_sql=expected_sql,
+            expected_encodings=(qw.VECTOR_SEQUENCE,),
+            vector_spec=qw.VectorSpec(
+                encoding=qw.VECTOR_SEQUENCE,
+                seq_params=(start, inc) if not use_fetch else None,
+            ),
+            use_fetch=use_fetch,
+            chunk0=(rows == 0),
+        )
+
+    sel_hc = [i if i < 1000 else 0 for i in range(2048)]
+    hc_str_vals = [f"item_{idx:04d}" for idx in sel_hc]
+    hc_list_vals = [[1] * 50 if idx == 0 else [idx] for idx in sel_hc]
+
+    cases_list: list[VectorCase] = [
+        # SEQUENCE_VECTOR (4) across TinyInt, SmallInt, Integer, BigInt
+        seq_case(
+            "seq_tiny_range",
+            qw.TYPE_TINYINT,
+            "TINYINT",
+            -128,
+            1,
+            256,
+            "SELECT CAST(i AS TINYINT) AS v FROM range(-128, 128, 1) AS t(i)",
+        ),
+        seq_case(
+            "seq_tiny_step_bounds",
+            qw.TYPE_TINYINT,
+            "TINYINT",
+            -128,
+            127,
+            3,
+            "SELECT CAST(v AS TINYINT) AS v FROM (VALUES (-128), (-1), (126)) AS t(v)",
+        ),
+        seq_case(
+            "seq_tiny_neg_bounds",
+            qw.TYPE_TINYINT,
+            "TINYINT",
+            127,
+            -128,
+            2,
+            "SELECT CAST(v AS TINYINT) AS v FROM (VALUES (127), (-1)) AS t(v)",
+        ),
+        seq_case(
+            "seq_tiny_neg",
+            qw.TYPE_TINYINT,
+            "TINYINT",
+            100,
+            -3,
+            67,
+            "SELECT CAST(i AS TINYINT) AS v FROM range(100, -100, -3) AS t(i)",
+        ),
+        seq_case(
+            "seq_tiny_zero",
+            qw.TYPE_TINYINT,
+            "TINYINT",
+            -128,
+            0,
+            5,
+            "SELECT CAST(-128 AS TINYINT) AS v FROM range(5)",
+        ),
+        seq_case("seq_tiny_empty", qw.TYPE_TINYINT, "TINYINT", 0, 1, 0, None),
+        seq_case(
+            "seq_small_bounds",
+            qw.TYPE_SMALLINT,
+            "SMALLINT",
+            -32768,
+            32767,
+            3,
+            "SELECT CAST(v AS SMALLINT) AS v FROM (VALUES (-32768), (-1), (32766)) AS t(v)",
+        ),
+        seq_case(
+            "seq_small_neg",
+            qw.TYPE_SMALLINT,
+            "SMALLINT",
+            1000,
+            -3,
+            667,
+            "SELECT CAST(i AS SMALLINT) AS v FROM range(1000, -1000, -3) AS t(i)",
+        ),
+        seq_case(
+            "seq_small_zero",
+            qw.TYPE_SMALLINT,
+            "SMALLINT",
+            32767,
+            0,
+            5,
+            "SELECT CAST(32767 AS SMALLINT) AS v FROM range(5)",
+        ),
+        seq_case("seq_small_empty", qw.TYPE_SMALLINT, "SMALLINT", 0, 1, 0, None),
+        seq_case(
+            "seq_int_bounds",
+            qw.TYPE_INTEGER,
+            "INTEGER",
+            -2147483648,
+            2147483647,
+            3,
+            "SELECT CAST(v AS INTEGER) AS v FROM (VALUES (-2147483648), (-1), (2147483646)) AS t(v)",
+        ),
+        seq_case(
+            "seq_int_neg",
+            qw.TYPE_INTEGER,
+            "INTEGER",
+            5000,
+            -7,
+            1000,
+            "SELECT CAST(i AS INTEGER) AS v FROM range(5000, 5000 - 1000 * 7, -7) AS t(i)",
+        ),
+        seq_case(
+            "seq_int_zero",
+            qw.TYPE_INTEGER,
+            "INTEGER",
+            -2147483648,
+            0,
+            5,
+            "SELECT CAST(-2147483648 AS INTEGER) AS v FROM range(5)",
+        ),
+        seq_case("seq_int_empty", qw.TYPE_INTEGER, "INTEGER", 0, 1, 0, None),
+        seq_case(
+            "seq_big_bounds",
+            qw.TYPE_BIGINT,
+            "BIGINT",
+            -(1 << 63),
+            (1 << 63) - 1,
+            3,
+            "SELECT v FROM (VALUES (CAST('-9223372036854775808' AS BIGINT)), (-1::BIGINT), (CAST('9223372036854775806' AS BIGINT))) AS t(v)",
+        ),
+        seq_case(
+            "seq_big_neg_bounds",
+            qw.TYPE_BIGINT,
+            "BIGINT",
+            (1 << 63) - 1,
+            -(1 << 63),
+            2,
+            "SELECT v FROM (VALUES (CAST('9223372036854775807' AS BIGINT)), (-1::BIGINT)) AS t(v)",
+        ),
+        seq_case(
+            "seq_big_zero",
+            qw.TYPE_BIGINT,
+            "BIGINT",
+            (1 << 63) - 1,
+            0,
+            5,
+            "SELECT CAST('9223372036854775807' AS BIGINT) AS v FROM range(5)",
+        ),
+        seq_case("seq_big_empty", qw.TYPE_BIGINT, "BIGINT", 0, 1, 0, None),
+        seq_case(
+            "seq_big_fetch",
+            qw.TYPE_BIGINT,
+            "BIGINT",
+            10000,
+            -3,
+            2500,
+            "SELECT i AS v FROM range(10000, 10000 - 2500 * 3, -3) AS t(i)",
+            use_fetch=True,
+        ),
+        # DICTIONARY_VECTOR (3) across scalars, nested, NULLs, 0-row, high-cardinality, nested-dict, multi-batch FETCH
+        VectorCase(
+            id="dict_varchar",
+            sql="wire:dict_varchar",
+            names=["v"],
+            wire_types=[qw.TYPE_VARCHAR],
+            duckdb_typeofs=["VARCHAR"],
+            expected_columns=[(["alpha", None, "gamma"] * 4)],
+            rows=12,
+            expected_duckdb_sql="SELECT (['alpha', NULL, 'gamma'])[1 + (i % 3)] AS v FROM range(12) AS t(i)",
+            expected_encodings=(qw.VECTOR_DICTIONARY,),
+            vector_spec=qw.VectorSpec(encoding=qw.VECTOR_DICTIONARY),
+        ),
+        VectorCase(
+            id="dict_integer",
+            sql="wire:dict_integer",
+            names=["v"],
+            wire_types=[qw.TYPE_INTEGER],
+            duckdb_typeofs=["INTEGER"],
+            expected_columns=[([10, None, -30] * 4)],
+            rows=12,
+            expected_duckdb_sql="SELECT ([10, NULL, -30])[1 + (i % 3)] AS v FROM range(12) AS t(i)",
+            expected_encodings=(qw.VECTOR_DICTIONARY,),
+            vector_spec=qw.VectorSpec(encoding=qw.VECTOR_DICTIONARY),
+        ),
+        VectorCase(
+            id="dict_decimal",
+            sql="wire:dict_decimal",
+            names=["v"],
+            wire_types=[qw.DecimalType(38, 18)],
+            duckdb_typeofs=["DECIMAL(38,18)"],
+            expected_columns=[([-12345678901234567890123456789012345678, None, 0] * 4)],
+            rows=12,
+            expected_duckdb_sql="SELECT ([CAST('-12345678901234567890.123456789012345678' AS DECIMAL(38,18)), NULL, CAST('0' AS DECIMAL(38,18))])[1 + (i % 3)] AS v FROM range(12) AS t(i)",
+            expected_encodings=(qw.VECTOR_DICTIONARY,),
+            vector_spec=qw.VectorSpec(encoding=qw.VECTOR_DICTIONARY),
+        ),
+        VectorCase(
+            id="dict_interval",
+            sql="wire:dict_interval",
+            names=["v"],
+            wire_types=[qw.TYPE_INTERVAL],
+            duckdb_typeofs=["INTERVAL"],
+            expected_columns=[([qw.IntervalValue(14, 3, 14706000007), None, qw.IntervalValue(-2, -5, -123456)] * 4)],
+            rows=12,
+            expected_duckdb_sql="SELECT ([INTERVAL '1 year 2 months 3 days 04:05:06.000007', NULL, INTERVAL '-2 months -5 days -123456 microseconds'])[1 + (i % 3)] AS v FROM range(12) AS t(i)",
+            expected_encodings=(qw.VECTOR_DICTIONARY,),
+            vector_spec=qw.VectorSpec(encoding=qw.VECTOR_DICTIONARY),
+        ),
+        VectorCase(
+            id="dict_list",
+            sql="wire:dict_list",
+            names=["v"],
+            wire_types=[qw.ListType(qw.TYPE_INTEGER)],
+            duckdb_typeofs=["INTEGER[]"],
+            expected_columns=[([[1, None, 3], None, []] * 4)],
+            rows=12,
+            expected_duckdb_sql="SELECT ([[1, NULL, 3], NULL, []::INTEGER[]])[1 + (i % 3)] AS v FROM range(12) AS t(i)",
+            expected_encodings=(qw.VECTOR_DICTIONARY,),
+            vector_spec=qw.VectorSpec(encoding=qw.VECTOR_DICTIONARY),
+        ),
+        VectorCase(
+            id="dict_struct",
+            sql="wire:dict_struct",
+            names=["v"],
+            wire_types=[qw.StructType((("a", qw.TYPE_INTEGER), ("b", qw.TYPE_VARCHAR)))],
+            duckdb_typeofs=["STRUCT(a INTEGER, b VARCHAR)"],
+            expected_columns=[([{"a": 1, "b": "x"}, None, {"a": None, "b": "z"}] * 4)],
+            rows=12,
+            expected_duckdb_sql="SELECT ([{'a': 1, 'b': 'x'}, NULL, {'a': NULL, 'b': 'z'}])[1 + (i % 3)] AS v FROM range(12) AS t(i)",
+            expected_encodings=(qw.VECTOR_DICTIONARY,),
+            vector_spec=qw.VectorSpec(encoding=qw.VECTOR_DICTIONARY),
+        ),
+        VectorCase(
+            id="dict_map",
+            sql="wire:dict_map",
+            names=["v"],
+            wire_types=[qw.MapType(qw.TYPE_VARCHAR, qw.TYPE_INTEGER)],
+            duckdb_typeofs=["MAP(VARCHAR, INTEGER)"],
+            expected_columns=[([[("k1", 10), ("k2", None)], None, []] * 4)],
+            rows=12,
+            expected_duckdb_sql="SELECT ([MAP(['k1', 'k2'], [10, NULL]), NULL, MAP([]::VARCHAR[], []::INTEGER[])])[1 + (i % 3)] AS v FROM range(12) AS t(i)",
+            expected_encodings=(qw.VECTOR_DICTIONARY,),
+            vector_spec=qw.VectorSpec(encoding=qw.VECTOR_DICTIONARY),
+        ),
+        VectorCase(
+            id="dict_empty",
+            sql="wire:dict_empty",
+            names=["v"],
+            wire_types=[qw.TYPE_VARCHAR],
+            duckdb_typeofs=["VARCHAR"],
+            expected_columns=[[]],
+            rows=0,
+            expected_encodings=(qw.VECTOR_DICTIONARY,),
+            vector_spec=qw.VectorSpec(encoding=qw.VECTOR_DICTIONARY),
+            chunk0=True,
+        ),
+        VectorCase(
+            id="dict_high_card",
+            sql="wire:dict_high_card",
+            names=["v"],
+            wire_types=[qw.TYPE_VARCHAR],
+            duckdb_typeofs=["VARCHAR"],
+            expected_columns=[hc_str_vals],
+            rows=2048,
+            expected_duckdb_sql="SELECT printf('item_%04d', CASE WHEN i < 1000 THEN i ELSE 0 END) AS v FROM range(2048) AS t(i)",
+            expected_encodings=(qw.VECTOR_DICTIONARY,),
+            vector_spec=qw.VectorSpec(encoding=qw.VECTOR_DICTIONARY),
+        ),
+        VectorCase(
+            id="dict_high_card_list",
+            sql="wire:dict_high_card_list",
+            names=["v"],
+            wire_types=[qw.ListType(qw.TYPE_INTEGER)],
+            duckdb_typeofs=["INTEGER[]"],
+            expected_columns=[hc_list_vals],
+            rows=2048,
+            expected_duckdb_sql="SELECT CASE WHEN i = 0 OR i >= 1000 THEN list_resize([]::INTEGER[], 50, 1::INTEGER) ELSE [CAST(i AS INTEGER)] END AS v FROM range(2048) AS t(i)",
+            expected_encodings=(qw.VECTOR_DICTIONARY,),
+            vector_spec=qw.VectorSpec(encoding=qw.VECTOR_DICTIONARY),
+        ),
+        VectorCase(
+            id="dict_fetch",
+            sql="wire:dict_fetch",
+            names=["v"],
+            wire_types=[qw.TYPE_VARCHAR],
+            duckdb_typeofs=["VARCHAR"],
+            expected_columns=[(["alpha", None, "gamma", "delta"] * 5)],
+            rows=20,
+            expected_duckdb_sql="SELECT (['alpha', NULL, 'gamma', 'delta'])[1 + (i % 4)] AS v FROM range(20) AS t(i)",
+            expected_encodings=(qw.VECTOR_DICTIONARY,),
+            vector_spec=qw.VectorSpec(encoding=qw.VECTOR_DICTIONARY),
+            use_fetch=True,
+        ),
+        VectorCase(
+            id="nested_dict_in_list",
+            sql="wire:nested_dict_in_list",
+            names=["v"],
+            wire_types=[qw.ListType(qw.TYPE_VARCHAR)],
+            duckdb_typeofs=["VARCHAR[]"],
+            expected_columns=[[["b", "a"], ["a", "b"], None, ["b", "a"]]],
+            rows=4,
+            expected_duckdb_sql="SELECT v FROM (VALUES (['b', 'a']), (['a', 'b']), (NULL::VARCHAR[]), (['b', 'a'])) AS t(v)",
+            expected_encodings=(qw.VECTOR_DICTIONARY,),
+            vector_spec=qw.VectorSpec(
+                encoding=qw.VECTOR_DICTIONARY,
+                children=(qw.VectorSpec(encoding=qw.VECTOR_DICTIONARY),),
+            ),
+        ),
+        VectorCase(
+            id="nested_dict_in_struct",
+            sql="wire:nested_dict_in_struct",
+            names=["v"],
+            wire_types=[qw.StructType((("a", qw.TYPE_INTEGER), ("b", qw.TYPE_VARCHAR)))],
+            duckdb_typeofs=["STRUCT(a INTEGER, b VARCHAR)"],
+            expected_columns=[[{"a": 20, "b": "y"}, {"a": 10, "b": "y"}, None, {"a": 20, "b": "y"}]],
+            rows=4,
+            expected_duckdb_sql="SELECT v FROM (VALUES ({'a': 20, 'b': 'y'}), ({'a': 10, 'b': 'y'}), (NULL::STRUCT(a INTEGER, b VARCHAR)), ({'a': 20, 'b': 'y'})) AS t(v)",
+            expected_encodings=(qw.VECTOR_DICTIONARY, qw.VECTOR_SEQUENCE),
+            vector_spec=qw.VectorSpec(
+                encoding=qw.VECTOR_DICTIONARY,
+                children=(
+                    qw.VectorSpec(encoding=qw.VECTOR_SEQUENCE, seq_params=(20, -10)),
+                    qw.VectorSpec(encoding=qw.VECTOR_DICTIONARY),
+                ),
+            ),
+        ),
+    ]
+    return {c.sql: c for c in cases_list}
+
+
+def _build_wire_vector_response(
+    key: str,
+    qid: qw.QueryId,
+    cases_map: dict[str, VectorCase],
+) -> tuple[qw.Prepared, list[qw.Fetched]]:
+    case = cases_map[key]
+    specs = {0: case.vector_spec} if case.vector_spec is not None else {}
+    if case.rows == 0:
+        chunks = (
+            [qw.Chunk(rows=0, types=case.wire_types, columns=[[] for _ in case.wire_types], vector_specs=specs)]
+            if case.chunk0
+            else []
+        )
+        return qw.Prepared(types=case.wire_types, names=case.names, more=False, chunks=chunks, query_uuid=qid), []
+    if case.use_fetch:
+        split = case.rows // 2
+        c1 = qw.Chunk(
+            rows=split,
+            types=case.wire_types,
+            columns=[col[:split] for col in case.expected_columns],
+            vector_specs=specs,
+        )
+        c2 = qw.Chunk(
+            rows=case.rows - split,
+            types=case.wire_types,
+            columns=[col[split:] for col in case.expected_columns],
+            vector_specs=specs,
+        )
+        b1 = qw.Fetched(chunk_count=1, total_batches=None, batch_index=1, types=case.wire_types, chunks=[c1])
+        b2 = qw.Fetched(chunk_count=1, total_batches=None, batch_index=2, types=case.wire_types, chunks=[c2])
+        return qw.Prepared(types=case.wire_types, names=case.names, more=True, chunks=[], query_uuid=qid), [b1, b2]
+    chunk = qw.Chunk(rows=case.rows, types=case.wire_types, columns=case.expected_columns, vector_specs=specs)
+    return qw.Prepared(types=case.wire_types, names=case.names, more=False, chunks=[chunk], query_uuid=qid), []
+
+
+def scenario_moonbit_to_duckdb_vectors(
+    duckdb_cli: str,
+    moonbit_cli: str,
+    out_dir: Path,
+    env: dict[str, str],
+) -> dict[str, Any]:
+    setup_sql = "SET GLOBAL quack_prepare_inline_rows = 1;\nSET GLOBAL quack_target_batch_bytes = 8192;"
+    cases = _duckdb_live_vector_cases()
+    checked: list[str] = []
+    with duckdb_server(duckdb_cli, setup_sql=setup_sql) as (peer_port, _):
+        with recorder(peer_port, out_dir / "moonbit-to-duckdb-vectors") as (port, records):
+            for case in cases:
+                parsed = _run_moonbit_query(moonbit_cli, port, case.sql, env, inline_rows=case.inline_rows)
+                cols = extract_moonbit_columns(
+                    parsed,
+                    expected_names=case.names,
+                    expected_types=case.wire_types,
+                )
+                assert cols == case.expected_columns, f"{case.id} row mismatch"
+                checked.append(case.id)
+    _check_wire_trace(records)
+    assert not [r for r in records if r["response_tag"] == qw.MSG_ERROR_RESPONSE], records
+    segments = _trace_prepare_segments(records)
+    assert len(segments) == len(cases), f"expected {len(cases)} segments, got {len(segments)}"
+    encodings_by_case: dict[str, list[int]] = {}
+    for case, seg in zip(cases, segments):
+        seg_encs = _trace_encodings(seg)
+        encodings_by_case[case.id] = seg_encs
+        for exp_enc in case.expected_encodings:
+            assert exp_enc in seg_encs, f"{case.id} expected encoding {exp_enc} in {seg_encs}"
+        if case.use_fetch:
+            verify_multibatch_fetch_trace(seg, require_ordered_indices=True)
+    encodings_seen = _trace_encodings(records)
+    assert qw.VECTOR_SEQUENCE in encodings_seen and qw.VECTOR_DICTIONARY in encodings_seen, encodings_seen
+    return {
+        "cases": checked,
+        "encodings_seen": encodings_seen,
+        "encodings_by_case": encodings_by_case,
+        "wire_exchanges": len(records),
+    }
+
+
+def scenario_duckdb_to_moonbit_vectors(
+    duckdb_cli: str,
+    moonbit_cli: str,
+    out_dir: Path,
+    env: dict[str, str],
+) -> dict[str, Any]:
+    cases = _moonbit_live_vector_cases()
+    checked: list[str] = []
+    with moonbit_server(moonbit_cli, env) as (peer_port, _):
+        with recorder(peer_port, out_dir / "duckdb-to-moonbit-vectors") as (port, records):
+            for case in cases:
+                _assert_duckdb_vector_query(duckdb_cli, port, case.sql, case)
+                checked.append(case.id)
+    _check_wire_trace(records)
+    assert not [r for r in records if r["response_tag"] == qw.MSG_ERROR_RESPONSE], records
+    segments = _trace_prepare_segments(records)
+    # _assert_duckdb_vector_query issues DESCRIBE (2k) + SELECT (2k + 1) per case.
+    assert len(segments) == len(cases) * 2, f"expected {len(cases) * 2} segments, got {len(segments)}"
+    encodings_by_case: dict[str, list[int]] = {}
+    for idx, case in enumerate(cases):
+        seg = segments[idx * 2 + 1]
+        seg_encs = _trace_encodings(seg)
+        encodings_by_case[case.id] = seg_encs
+        for exp_enc in case.expected_encodings:
+            assert exp_enc in seg_encs, f"{case.id} expected MoonBit encoding {exp_enc} in {seg_encs}"
+        if case.use_fetch:
+            verify_multibatch_fetch_trace(seg, require_ordered_indices=False)
+    encodings_seen = _trace_encodings(records)
+    assert qw.VECTOR_SEQUENCE in encodings_seen and qw.VECTOR_DICTIONARY in encodings_seen, encodings_seen
+    return {
+        "cases": checked,
+        "encodings_seen": encodings_seen,
+        "encodings_by_case": encodings_by_case,
+        "wire_exchanges": len(records),
+    }
+
+
+def _run_wire_to_vectors(
+    peer_cm: Any,
+    out_dir: Path,
+    subdir: str,
+    cases: tuple[VectorCase, ...],
+    *,
+    require_ordered_fetch: bool,
+) -> dict[str, Any]:
+    checked: list[str] = []
+    encodings_by_case: dict[str, list[int]] = {}
+    with peer_cm as (peer_port, _):
+        with recorder(peer_port, out_dir / subdir) as (port, records):
+            client = qw.QuackWireClient("127.0.0.1", port, timeout=30.0)
+            conn = client.connect(TOKEN)
+            assert isinstance(conn.response.body, qw.Connected), conn.response.body
+            for case in cases:
+                prep = client.prepare(case.sql, inline_rows=case.inline_rows)
+                assert isinstance(prep.response.body, qw.Prepared), f"{case.id} PREPARE failed: {prep.response.body!r}"
+                pb = prep.response.body
+                assert pb.names == case.names, f"{case.id} names {pb.names} != {case.names}"
+                assert pb.types == case.wire_types, f"{case.id} types {pb.types} != {case.wire_types}"
+
+                cols: list[list[Any]] = [[] for _ in case.wire_types]
+                case_encs: set[int] = set()
+                for ch in pb.chunks:
+                    case_encs.update(ch.all_encodings)
+                    for i, col in enumerate(ch.columns):
+                        cols[i].extend(col)
+
+                if pb.more:
+                    batch_idx = 1
+                    while True:
+                        fx = client.fetch(pb.query_uuid, batch_idx, batch_idx - 1)
+                        assert isinstance(fx.response.body, qw.Fetched), f"{case.id} FETCH({batch_idx}) failed"
+                        fb = fx.response.body
+                        if fb.chunk_count == 0:
+                            assert fb.batch_index is None and fb.total_batches == batch_idx - 1, fb
+                            break
+                        assert fb.batch_index == batch_idx, fb
+                        for ch in fb.chunks:
+                            case_encs.update(ch.all_encodings)
+                            for i, col in enumerate(ch.columns):
+                                cols[i].extend(col)
+                        batch_idx += 1
+                    assert isinstance(client.ack(pb.query_uuid).response.body, qw.Success)
+
+                assert cols == case.expected_columns, f"{case.id} row mismatch"
+                sorted_encs = sorted(case_encs)
+                encodings_by_case[case.id] = sorted_encs
+                for exp_enc in case.expected_encodings:
+                    assert exp_enc in case_encs, f"{case.id} expected encoding {exp_enc}, got {sorted_encs}"
+                checked.append(case.id)
+            assert isinstance(client.disconnect().response.body, qw.Success)
+
+    _check_wire_trace(records)
+    assert not [r for r in records if r["response_tag"] == qw.MSG_ERROR_RESPONSE], records
+    segments = _trace_prepare_segments(records)
+    assert len(segments) == len(cases), f"expected {len(cases)} segments, got {len(segments)}"
+    for case, seg in zip(cases, segments):
+        if case.use_fetch:
+            verify_multibatch_fetch_trace(seg, require_ordered_indices=require_ordered_fetch)
+    encodings_seen = _trace_encodings(records)
+    assert qw.VECTOR_SEQUENCE in encodings_seen and qw.VECTOR_DICTIONARY in encodings_seen, encodings_seen
+    return {
+        "cases": checked,
+        "encodings_seen": encodings_seen,
+        "encodings_by_case": encodings_by_case,
+        "wire_exchanges": len(records),
+    }
+
+
+def scenario_wire_to_duckdb_vectors(duckdb_cli: str, out_dir: Path) -> dict[str, Any]:
+    setup_sql = "SET GLOBAL quack_prepare_inline_rows = 1;\nSET GLOBAL quack_target_batch_bytes = 8192;"
+    return _run_wire_to_vectors(
+        duckdb_server(duckdb_cli, setup_sql=setup_sql),
+        out_dir,
+        "wire-to-duckdb-vectors",
+        _duckdb_live_vector_cases(),
+        require_ordered_fetch=True,
+    )
+
+
+def scenario_wire_to_moonbit_vectors(
+    moonbit_cli: str,
+    out_dir: Path,
+    env: dict[str, str],
+) -> dict[str, Any]:
+    return _run_wire_to_vectors(
+        moonbit_server(moonbit_cli, env),
+        out_dir,
+        "wire-to-moonbit-vectors",
+        _moonbit_live_vector_cases(),
+        require_ordered_fetch=True,
+    )
+
+
+def scenario_from_wire_duckdb_vectors(duckdb_cli: str, out_dir: Path) -> dict[str, Any]:
+    cases_map = _wire_vector_server_cases()
+    checked: list[str] = []
+
+    def prepare_fn(sql: str, qid: qw.QueryId, _conn: str) -> tuple[qw.Prepared, list[qw.Fetched]]:
+        return _build_wire_vector_response(sql, qid, cases_map)
+
+    with wire_server(prepare_fn) as peer_port:
+        with recorder(peer_port, out_dir / "duckdb-from-wire-vectors") as (port, records):
+            for key, case in cases_map.items():
+                _assert_duckdb_vector_query(duckdb_cli, port, key, case)
+                checked.append(case.id)
+    _check_wire_trace(records)
+    encodings_seen = _trace_encodings(records)
+    assert qw.VECTOR_SEQUENCE in encodings_seen and qw.VECTOR_DICTIONARY in encodings_seen, encodings_seen
+    return {"cases": checked, "encodings_seen": encodings_seen, "wire_exchanges": len(records)}
+
+
+def scenario_from_wire_moonbit_vectors(
+    moonbit_cli: str,
+    out_dir: Path,
+    env: dict[str, str],
+) -> dict[str, Any]:
+    cases_map = _wire_vector_server_cases()
+    checked: list[str] = []
+
+    def prepare_fn(sql: str, qid: qw.QueryId, _conn: str) -> tuple[qw.Prepared, list[qw.Fetched]]:
+        return _build_wire_vector_response(sql, qid, cases_map)
+
+    with wire_server(prepare_fn) as peer_port:
+        with recorder(peer_port, out_dir / "moonbit-from-wire-vectors") as (port, records):
+            for key, case in cases_map.items():
+                parsed = _run_moonbit_query(moonbit_cli, port, key, env)
+                cols = extract_moonbit_columns(
+                    parsed,
+                    expected_names=case.names,
+                    expected_types=case.wire_types,
+                )
+                assert cols == case.expected_columns, f"{case.id} mismatch: {len(cols[0])} rows"
+                checked.append(case.id)
+    _check_wire_trace(records)
+    encodings_seen = _trace_encodings(records)
+    assert qw.VECTOR_SEQUENCE in encodings_seen and qw.VECTOR_DICTIONARY in encodings_seen, encodings_seen
+    return {"cases": checked, "encodings_seen": encodings_seen, "wire_exchanges": len(records)}
+
+
 def _encode_prepared_single_chunk(
     raw_type: bytes,
     col_name: str,
     qid: qw.QueryId,
     conn_id: str,
     write_vector_fn: Callable[[qw.BinaryWriter], None],
+    *,
+    rows: int = 1,
 ) -> bytes:
     w = qw.BinaryWriter()
     w.index_field(1, qw.MSG_PREPARE_RESPONSE)
@@ -2723,7 +3725,7 @@ def _encode_prepared_single_chunk(
     w.index_field(4, 1)
     w.bool(True)
     w.field(300)
-    w.index_field(100, 1)
+    w.index_field(100, rows)
     w.index_field(101, 1)
     w.buf.extend(raw_type)
     w.index_field(102, 1)
@@ -2929,6 +3931,17 @@ def _refusal_chunk_payloads(qid: qw.QueryId, conn_id: str) -> list[tuple[str, by
     w_map_si.logical_type(qw.MapType(qw.TYPE_VARCHAR, qw.TYPE_INTEGER))
     raw_map_si = bytes(w_map_si.buf)
 
+    def _raw_type(t: qw.LogicalType) -> bytes:
+        bw = qw.BinaryWriter()
+        bw.logical_type(t)
+        return bytes(bw.buf)
+
+    raw_int = _raw_type(qw.TYPE_INTEGER)
+    raw_varchar = _raw_type(qw.TYPE_VARCHAR)
+    raw_uint = _raw_type(qw.TYPE_UINTEGER)
+    raw_tinyint = _raw_type(qw.TYPE_TINYINT)
+    raw_list_list_int = _raw_type(qw.ListType(qw.ListType(qw.TYPE_INTEGER)))
+
     def write_bad_sqlnull(has_mask: bool, mask_bytes: bytes) -> Callable[[qw.BinaryWriter], None]:
         def _fn(w: qw.BinaryWriter) -> None:
             w.field(100)
@@ -3097,6 +4110,225 @@ def _refusal_chunk_payloads(qid: qw.QueryId, conn_id: str) -> list[tuple[str, by
             "multichunk_nested_budget",
             encode_multichunk_const_budget(),
             ("cell budget", "Limit"),
+        ),
+        (
+            "fsst_vector_1",
+            _encode_prepared_single_chunk(
+                raw_varchar,
+                "s",
+                qid,
+                conn_id,
+                lambda w: (w.index_field(90, qw.VECTOR_FSST), w.end_object()),
+            ),
+            ("FSST_VECTOR", "1", "Unsupported", "unsupported"),
+        ),
+        (
+            "shredded_vector_5",
+            _encode_prepared_single_chunk(
+                raw_int,
+                "v",
+                qid,
+                conn_id,
+                lambda w: (w.index_field(90, qw.VECTOR_SHREDDED), w.end_object()),
+            ),
+            ("SHREDDED_VECTOR", "5", "Unsupported", "unsupported"),
+        ),
+        (
+            "unknown_vector_99",
+            _encode_prepared_single_chunk(
+                raw_int,
+                "v",
+                qid,
+                conn_id,
+                lambda w: (w.index_field(90, 99), w.end_object()),
+            ),
+            ("99", "Unsupported", "unsupported"),
+        ),
+        (
+            "dict_bad_sel_size",
+            _encode_prepared_single_chunk(
+                raw_int,
+                "v",
+                qid,
+                conn_id,
+                lambda w: (
+                    w.index_field(90, qw.VECTOR_DICTIONARY),
+                    w.field(91),
+                    w.blob(b"\x00\x00\x00"),
+                    w.index_field(92, 1),
+                    w.vector(qw.TYPE_INTEGER, [42]),
+                ),
+                rows=1,
+            ),
+            ("selection vector size", "sel", "Malformed"),
+        ),
+        (
+            "dict_sel_oob",
+            _encode_prepared_single_chunk(
+                raw_int,
+                "v",
+                qid,
+                conn_id,
+                lambda w: (
+                    w.index_field(90, qw.VECTOR_DICTIONARY),
+                    w.field(91),
+                    w.blob(struct.pack("<2I", 0, 5)),
+                    w.index_field(92, 2),
+                    w.vector(qw.TYPE_INTEGER, [10, 20]),
+                ),
+                rows=2,
+            ),
+            ("out of range", "dict_count", "Malformed"),
+        ),
+        (
+            "dict_zero_count_nonempty",
+            _encode_prepared_single_chunk(
+                raw_int,
+                "v",
+                qid,
+                conn_id,
+                lambda w: (
+                    w.index_field(90, qw.VECTOR_DICTIONARY),
+                    w.field(91),
+                    w.blob(struct.pack("<1I", 0)),
+                    w.index_field(92, 0),
+                    w.vector(qw.TYPE_INTEGER, []),
+                ),
+                rows=1,
+            ),
+            ("dict_count", "0", "Malformed"),
+        ),
+        (
+            "dict_nested_budget_bomb",
+            _encode_prepared_single_chunk(
+                raw_list_int,
+                "xs",
+                qid,
+                conn_id,
+                lambda w: (
+                    w.index_field(90, qw.VECTOR_DICTIONARY),
+                    w.field(91),
+                    w.blob(struct.pack("<2048I", *([0] * 2048))),
+                    w.index_field(92, 1),
+                    w.field(100),
+                    w.bool(False),
+                    w.index_field(104, 300),
+                    w.index_field(105, 1),
+                    w.index_field(100, 0),
+                    w.index_field(101, 300),
+                    w.end_object(),
+                    w.field(106),
+                    w.vector(qw.TYPE_INTEGER, [1] * 300),
+                    w.end_object(),
+                ),
+                rows=2048,
+            ),
+            ("cell budget", "Limit"),
+        ),
+        (
+            "dict_unref_budget_bomb",
+            _encode_prepared_single_chunk(
+                raw_list_list_int,
+                "xs",
+                qid,
+                conn_id,
+                lambda w: (
+                    w.index_field(90, qw.VECTOR_DICTIONARY),
+                    w.field(91),
+                    w.blob(struct.pack("<1I", 0)),
+                    w.index_field(92, 2),
+                    w.field(100),
+                    w.bool(False),
+                    w.index_field(104, 1001),
+                    w.index_field(105, 2),
+                    w.index_field(100, 0),
+                    w.index_field(101, 1),
+                    w.end_object(),
+                    w.index_field(100, 1),
+                    w.index_field(101, 1000),
+                    w.end_object(),
+                    w.field(106),
+                    w.field(100),
+                    w.bool(False),
+                    w.index_field(104, 1000),
+                    w.index_field(105, 1001),
+                    w.index_field(100, 0),
+                    w.index_field(101, 1),
+                    w.end_object(),
+                    *[
+                        op
+                        for _ in range(1000)
+                        for op in (
+                            w.index_field(100, 0),
+                            w.index_field(101, 1000),
+                            w.end_object(),
+                        )
+                    ],
+                    w.field(106),
+                    w.vector(qw.TYPE_INTEGER, [1] * 1000),
+                    w.end_object(),
+                    w.end_object(),
+                ),
+                rows=1,
+            ),
+            ("cell budget", "Limit"),
+        ),
+        (
+            "seq_invalid_type_varchar",
+            _encode_prepared_single_chunk(
+                raw_varchar,
+                "s",
+                qid,
+                conn_id,
+                lambda w: (
+                    w.index_field(90, qw.VECTOR_SEQUENCE),
+                    w.field(91),
+                    w.sleb(0),
+                    w.field(92),
+                    w.sleb(1),
+                    w.end_object(),
+                ),
+                rows=3,
+            ),
+            ("SEQUENCE_VECTOR", "Varchar", "Unsupported", "Malformed"),
+        ),
+        (
+            "seq_invalid_type_unsigned",
+            _encode_prepared_single_chunk(
+                raw_uint,
+                "u",
+                qid,
+                conn_id,
+                lambda w: (
+                    w.index_field(90, qw.VECTOR_SEQUENCE),
+                    w.field(91),
+                    w.sleb(0),
+                    w.field(92),
+                    w.sleb(1),
+                    w.end_object(),
+                ),
+                rows=3,
+            ),
+            ("SEQUENCE_VECTOR", "UInteger", "Unsupported", "Malformed"),
+        ),
+        (
+            "seq_overflow_tinyint",
+            _encode_prepared_single_chunk(
+                raw_tinyint,
+                "t",
+                qid,
+                conn_id,
+                lambda w: (
+                    w.index_field(90, qw.VECTOR_SEQUENCE),
+                    w.field(91),
+                    w.sleb(126),
+                    w.field(92),
+                    w.sleb(2),
+                    w.end_object(),
+                ),
+                rows=3,
+            ),
+            ("overflow", "TinyInt", "Malformed", "Limit"),
         ),
     ]
 
@@ -3269,6 +4501,14 @@ def main() -> int:
             trace_dir="moonbit-to-duckdb-nested",
             fn=lambda _: scenario_moonbit_to_duckdb_nested(args.duckdb, args.moonbit, args.out, env),
         )
+        run_scenario(
+            results,
+            scenario_id="moonbit-to-duckdb-vectors",
+            client_kind="real_client",
+            direction="MoonBit native → DuckDB v2.0.1",
+            trace_dir="moonbit-to-duckdb-vectors",
+            fn=lambda _: scenario_moonbit_to_duckdb_vectors(args.duckdb, args.moonbit, args.out, env),
+        )
         if args.browser:
             run_scenario(
                 results,
@@ -3358,6 +4598,14 @@ def main() -> int:
             trace_dir="duckdb-to-moonbit-nested",
             fn=lambda _: scenario_duckdb_to_moonbit_nested(args.duckdb, args.moonbit, args.out, env),
         )
+        run_scenario(
+            results,
+            scenario_id="duckdb-to-moonbit-vectors",
+            client_kind="real_client",
+            direction="DuckDB v2.0.1 → MoonBit native",
+            trace_dir="duckdb-to-moonbit-vectors",
+            fn=lambda _: scenario_duckdb_to_moonbit_vectors(args.duckdb, args.moonbit, args.out, env),
+        )
 
     # 3a. Wire Verifier -> DuckDB v2.0.1 (and DuckDB <- Wire Verifier server)
     run_scenario(
@@ -3420,6 +4668,22 @@ def main() -> int:
         direction="DuckDB v2.0.1 ← Wire verifier",
         trace_dir="duckdb-from-wire-nested",
         fn=lambda _: scenario_from_wire_duckdb_nested(args.duckdb, args.out),
+    )
+    run_scenario(
+        results,
+        scenario_id="wire-to-duckdb-vectors",
+        client_kind="wire_verifier",
+        direction="Wire verifier → DuckDB v2.0.1",
+        trace_dir="wire-to-duckdb-vectors",
+        fn=lambda _: scenario_wire_to_duckdb_vectors(args.duckdb, args.out),
+    )
+    run_scenario(
+        results,
+        scenario_id="duckdb-from-wire-vectors",
+        client_kind="wire_verifier",
+        direction="DuckDB v2.0.1 ← Wire verifier",
+        trace_dir="duckdb-from-wire-vectors",
+        fn=lambda _: scenario_from_wire_duckdb_vectors(args.duckdb, args.out),
     )
 
     if not args.duckdb_only:
@@ -3485,6 +4749,22 @@ def main() -> int:
             direction="MoonBit native ← Wire verifier",
             trace_dir="moonbit-from-wire-nested",
             fn=lambda _: scenario_from_wire_moonbit_nested(args.moonbit, args.out, env),
+        )
+        run_scenario(
+            results,
+            scenario_id="wire-to-moonbit-vectors",
+            client_kind="wire_verifier",
+            direction="Wire verifier → MoonBit native",
+            trace_dir="wire-to-moonbit-vectors",
+            fn=lambda _: scenario_wire_to_moonbit_vectors(args.moonbit, args.out, env),
+        )
+        run_scenario(
+            results,
+            scenario_id="moonbit-from-wire-vectors",
+            client_kind="wire_verifier",
+            direction="MoonBit native ← Wire verifier",
+            trace_dir="moonbit-from-wire-vectors",
+            fn=lambda _: scenario_from_wire_moonbit_vectors(args.moonbit, args.out, env),
         )
 
     # 4. Explicit Named Refusal Checks (excluded from upstream PASS counts!)

@@ -1531,3 +1531,771 @@ test "max_nesting_depth = 16 and shared cell budget enforcement" {
   }
   assert_true(res_enc_multi is Err(Limit(_)))
 }
+
+///|
+fn concat_bytes(parts : Array[Bytes]) -> Bytes {
+  let out : Array[Byte] = []
+  for part in parts {
+    for b in part {
+      out.push(b)
+    }
+  }
+  Bytes::from_array(out)
+}
+
+///|
+fn sel_u32_bytes(indices : Array[Int32]) -> Bytes {
+  let w : Writer = { bytes: [], }
+  for idx in indices {
+    w.fixed(idx.to_uint64(), 4)
+  }
+  Bytes::from_array(w.bytes)
+}
+
+///|
+fn expect_vector_unsupported(
+  bytes : Bytes,
+  typ : Type,
+  rows : Int32,
+  fragment : String,
+) -> Unit raise {
+  let r : Reader = { bytes, position: 0, }
+  let res = Ok(r.vector(typ, rows)) catch { e => Err(e) }
+  guard res is Err(Unsupported(msg)) else {
+    fail("expected Unsupported(\{fragment}), got \{@debug.to_string(res)}")
+  }
+  assert_true(msg.contains(fragment))
+}
+
+///|
+fn expect_vector_malformed(
+  bytes : Bytes,
+  typ : Type,
+  rows : Int32,
+  fragment : String,
+) -> Unit raise {
+  let r : Reader = { bytes, position: 0, }
+  let res = Ok(r.vector(typ, rows)) catch { e => Err(e) }
+  guard res is Err(Malformed(msg)) else {
+    fail("expected Malformed(\{fragment}), got \{@debug.to_string(res)}")
+  }
+  assert_true(msg.contains(fragment))
+}
+
+///|
+fn expect_vector_limit(
+  bytes : Bytes,
+  typ : Type,
+  rows : Int32,
+  budget : Int32,
+) -> Unit raise {
+  let r : Reader = { bytes, position: 0, }
+  let res = Ok(r.vector(typ, rows, budget=Ref(budget))) catch { e => Err(e) }
+  assert_true(res is Err(Limit(_)))
+}
+
+///|
+fn write_flat_vector(
+  w : Writer,
+  typ : Type,
+  values : Array[Value],
+) -> Unit raise {
+  w.write_flat_payload(typ, values, Ref(max_cells), 0, 1, None)
+}
+
+///|
+fn write_seq_bytes(start : Int64, increment : Int64) -> Bytes {
+  let w : Writer = { bytes: [], }
+  w.index_field(90, 4UL)
+  w.field(91)
+  w.sleb(start)
+  w.field(92)
+  w.sleb(increment)
+  w.field(end_object)
+  Bytes::from_array(w.bytes)
+}
+
+///|
+test "real DuckDB v2.0.1 SEQUENCE_VECTOR and DICTIONARY_VECTOR wire bytes decode and match encoder" {
+  let seq_2048 = b"\x01\x00\x04\x03\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\xff\xff\x01\x00\x01\x64\x00\x0e\xff\xff\x02\x00\x01\x05\x72\x61\x6e\x67\x65\x04\x00\x01\x01\x2c\x01\x64\x00\x80\x10\x65\x00\x01\x64\x00\x0e\xff\xff\x66\x00\x01\x5a\x00\x04\x5b\x00\x00\x5c\x00\x01\xff\xff\xff\xff\xff\xff\x05\x00\x00\x01\xff\xff"
+  let seq_2048_msg = single_column_message(
+    BigInt,
+    Array::makei(2048, i => Value::Signed(i.to_int64())),
+    name="range",
+    id_lower=1UL,
+  )
+  @debug.assert_eq(decode(seq_2048), seq_2048_msg)
+  assert_eq(encode(seq_2048_msg), seq_2048)
+
+  // Multi-chunk SELECT range FROM range(4000): 2048 + 1952 rows, both SEQUENCE_VECTOR.
+  let seq_4000 = b"\x01\x00\x04\x03\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\xff\xff\x01\x00\x01\x64\x00\x0e\xff\xff\x02\x00\x01\x05\x72\x61\x6e\x67\x65\x04\x00\x02\x01\x2c\x01\x64\x00\x80\x10\x65\x00\x01\x64\x00\x0e\xff\xff\x66\x00\x01\x5a\x00\x04\x5b\x00\x00\x5c\x00\x01\xff\xff\xff\xff\xff\xff\x01\x2c\x01\x64\x00\xa0\x0f\x65\x00\x01\x64\x00\x0e\xff\xff\x66\x00\x01\x5a\x00\x04\x5b\x00\x80\x10\x5c\x00\x01\xff\xff\xff\xff\xff\xff\x05\x00\x00\x02\xff\xff"
+  let seq_4000_msg : Message = {
+    connection: "",
+    query: None,
+    body: Prepared(
+      {
+        types: [BigInt],
+        names: ["range"],
+        chunks: [
+          {
+            rows: 2048,
+            columns: [Array::makei(2048, i => Value::Signed(i.to_int64()))],
+          },
+          {
+            rows: 1952,
+            columns: [
+              Array::makei(1952, i => Value::Signed((2048 + i).to_int64())),
+            ],
+          },
+        ],
+        more: false,
+      },
+      { upper: 0L, lower: 2UL, },
+    ),
+  }
+  @debug.assert_eq(decode(seq_4000), seq_4000_msg)
+  assert_eq(encode(seq_4000_msg), seq_4000)
+
+  // Negative start and negative increment: SELECT range FROM range(-5, -4096, -2) -> 2046 rows.
+  let seq_neg_neg = b"\x01\x00\x04\x03\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\xff\xff\x01\x00\x01\x64\x00\x0e\xff\xff\x02\x00\x01\x05\x72\x61\x6e\x67\x65\x04\x00\x01\x01\x2c\x01\x64\x00\xfe\x0f\x65\x00\x01\x64\x00\x0e\xff\xff\x66\x00\x01\x5a\x00\x04\x5b\x00\x7b\x5c\x00\x7e\xff\xff\xff\xff\xff\xff\x05\x00\x00\x03\xff\xff"
+  let seq_neg_msg = single_column_message(
+    BigInt,
+    Array::makei(2046, i => Value::Signed(-5L - i.to_int64() * 2L)),
+    name="range",
+    id_lower=3UL,
+  )
+  @debug.assert_eq(decode(seq_neg_neg), seq_neg_msg)
+  assert_eq(encode(seq_neg_msg), seq_neg_neg)
+
+  // Real DuckDB v2.0.1 DICTIONARY_VECTOR (VARCHAR with NULL): SELECT ['a', NULL, 'b'][1 + (i % 3)] FROM range(1024) t(i)
+  let dict_1024_null = concat_bytes([
+    b"\x01\x00\x04\x03\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\xff\xff\x01\x00\x01\x64\x00\x19\xff\xff\x02\x00\x01\x29\x6c\x69\x73\x74\x5f\x76\x61\x6c\x75\x65\x28\x27\x61\x27\x2c\x20\x4e\x55\x4c\x4c\x2c\x20\x27\x62\x27\x29\x5b\x28\x31\x20\x2b\x20\x28\x69\x20\x25\x20\x33\x29\x29\x5d\x04\x00\x01\x01\x2c\x01\x64\x00\x80\x08\x65\x00\x01\x64\x00\x19\xff\xff\x66\x00\x01\x5a\x00\x03\x5b\x00\x80\x20",
+    sel_u32_bytes(Array::makei(1024, i => i % 3)),
+    b"\x5c\x00\x03\x64\x00\x01\x65\x00\x08\xfd\xff\xff\xff\xff\xff\xff\xff\x6b\x00\x02\x6c\x00\x0c\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x6d\x00\x02\x61\x62\xff\xff\xff\xff\xff\xff\x05\x00\x00\x04\xff\xff",
+  ])
+  let dict_1024_null_vals = Array::makei(1024, i => {
+    match i % 3 {
+      0 => Value::Text("a")
+      1 => Null
+      _ => Text("b")
+    }
+  })
+  let dict_1024_null_msg = single_column_message(
+    Varchar,
+    dict_1024_null_vals,
+    name="list_value('a', NULL, 'b')[(1 + (i % 3))]",
+    id_lower=4UL,
+  )
+  @debug.assert_eq(decode(dict_1024_null), dict_1024_null_msg)
+  assert_eq(encode(dict_1024_null_msg), dict_1024_null)
+
+  // Real DuckDB v2.0.1 DICTIONARY_VECTOR (LIST(INTEGER)): SELECT [[1, 2], [3]][1 + (i % 2)] FROM range(1024) t(i)
+  let dict_1024_list = concat_bytes([
+    b"\x01\x00\x04\x03\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\xff\xff\x01\x00\x01\x64\x00\x65\x65\x00\x01\x64\x00\x04\xc8\x00\x64\x00\x0d\xff\xff\xff\xff\xff\xff\x02\x00\x01\x3a\x6c\x69\x73\x74\x5f\x76\x61\x6c\x75\x65\x28\x6c\x69\x73\x74\x5f\x76\x61\x6c\x75\x65\x28\x31\x2c\x20\x32\x29\x2c\x20\x6c\x69\x73\x74\x5f\x76\x61\x6c\x75\x65\x28\x33\x29\x29\x5b\x28\x31\x20\x2b\x20\x28\x69\x20\x25\x20\x32\x29\x29\x5d\x04\x00\x01\x01\x2c\x01\x64\x00\x80\x08\x65\x00\x01\x64\x00\x65\x65\x00\x01\x64\x00\x04\xc8\x00\x64\x00\x0d\xff\xff\xff\xff\xff\xff\x66\x00\x01\x5a\x00\x03\x5b\x00\x80\x20",
+    sel_u32_bytes(Array::makei(1024, i => i % 2)),
+    b"\x5c\x00\x02\x64\x00\x00\x68\x00\x03\x69\x00\x02\x64\x00\x00\x65\x00\x02\xff\xff\x64\x00\x02\x65\x00\x01\xff\xff\x6a\x00\x64\x00\x00\x66\x00\x0c\x01\x00\x00\x00\x02\x00\x00\x00\x03\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\x05\x00\x00\x05\xff\xff",
+  ])
+  let dict_1024_list_vals = Array::makei(1024, i => {
+    if i % 2 == 0 {
+      Value::List([Signed(1L), Signed(2L)])
+    } else {
+      List([Signed(3L)])
+    }
+  })
+  let dict_1024_list_msg = single_column_message(
+    List(Integer),
+    dict_1024_list_vals,
+    name="list_value(list_value(1, 2), list_value(3))[(1 + (i % 2))]",
+    id_lower=5UL,
+  )
+  @debug.assert_eq(decode(dict_1024_list), dict_1024_list_msg)
+  assert_eq(encode(dict_1024_list_msg), dict_1024_list)
+
+  // Real DuckDB v2.0.1 DICTIONARY_VECTOR (MAP(VARCHAR, INTEGER)) with empty MAP slot.
+  let dict_1024_map = concat_bytes([
+    b"\x01\x00\x04\x03\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\xff\xff\x01\x00\x01\x64\x00\x66\x65\x00\x01\x64\x00\x04\xc8\x00\x64\x00\x64\x65\x00\x01\x64\x00\x05\xc8\x00\x02\x00\x00\x03\x6b\x65\x79\x01\x00\x64\x00\x19\xff\xff\xff\xff\x00\x00\x05\x76\x61\x6c\x75\x65\x01\x00\x64\x00\x0d\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x02\x00\x01\x63\x6c\x69\x73\x74\x5f\x76\x61\x6c\x75\x65\x28\x22\x6d\x61\x70\x22\x28\x6c\x69\x73\x74\x5f\x76\x61\x6c\x75\x65\x28\x27\x61\x27\x29\x2c\x20\x6c\x69\x73\x74\x5f\x76\x61\x6c\x75\x65\x28\x31\x29\x29\x2c\x20\x22\x6d\x61\x70\x22\x28\x6c\x69\x73\x74\x5f\x76\x61\x6c\x75\x65\x28\x29\x2c\x20\x6c\x69\x73\x74\x5f\x76\x61\x6c\x75\x65\x28\x29\x29\x29\x5b\x28\x31\x20\x2b\x20\x28\x69\x20\x25\x20\x32\x29\x29\x5d\x04\x00\x01\x01\x2c\x01\x64\x00\x80\x08\x65\x00\x01\x64\x00\x66\x65\x00\x01\x64\x00\x04\xc8\x00\x64\x00\x64\x65\x00\x01\x64\x00\x05\xc8\x00\x02\x00\x00\x03\x6b\x65\x79\x01\x00\x64\x00\x19\xff\xff\xff\xff\x00\x00\x05\x76\x61\x6c\x75\x65\x01\x00\x64\x00\x0d\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x66\x00\x01\x5a\x00\x03\x5b\x00\x80\x20",
+    sel_u32_bytes(Array::makei(1024, i => i % 2)),
+    b"\x5c\x00\x02\x64\x00\x00\x68\x00\x01\x69\x00\x02\x64\x00\x00\x65\x00\x01\xff\xff\x64\x00\x01\x65\x00\x00\xff\xff\x6a\x00\x64\x00\x00\x67\x00\x02\x64\x00\x00\x6b\x00\x01\x6c\x00\x04\x01\x00\x00\x00\x6d\x00\x01\x61\xff\xff\x64\x00\x00\x66\x00\x04\x01\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x05\x00\x00\x06\xff\xff",
+  ])
+  let dict_1024_map_vals = Array::makei(1024, i => {
+    if i % 2 == 0 {
+      Value::Map([(Text("a"), Signed(1L))])
+    } else {
+      Map([])
+    }
+  })
+  let dict_1024_map_msg = single_column_message(
+    Map(Varchar, Integer),
+    dict_1024_map_vals,
+    name="list_value(\"map\"(list_value('a'), list_value(1)), \"map\"(list_value(), list_value()))[(1 + (i % 2))]",
+    id_lower=6UL,
+  )
+  @debug.assert_eq(decode(dict_1024_map), dict_1024_map_msg)
+  @debug.assert_eq(decode(encode(dict_1024_map_msg)), dict_1024_map_msg)
+}
+
+///|
+test "VectorType unsupported encodings, SEQUENCE_VECTOR validation/overflow, and DICTIONARY_VECTOR validation" {
+  // Unsupported encodings: FSST_VECTOR (1), SHREDDED_VECTOR (5), and unknown (6).
+  for
+    pair in [
+      (1UL, "FSST_VECTOR (1)"),
+      (5UL, "SHREDDED_VECTOR (5)"),
+      (6UL, "vector encoding 6"),
+    ] {
+    let w : Writer = { bytes: [], }
+    w.index_field(90, pair.0)
+    expect_vector_unsupported(Bytes::from_array(w.bytes), Varchar, 1, pair.1)
+  }
+
+  // SEQUENCE_VECTOR valid signed types, zero increment, 0 rows, and exact bounds.
+  let r_tiny : Reader = { bytes: write_seq_bytes(-128L, 127L), position: 0, }
+  @debug.assert_eq(r_tiny.vector(TinyInt, 3), [
+    Signed(-128L),
+    Signed(-1L),
+    Signed(126L),
+  ])
+  let r_small : Reader = {
+    bytes: write_seq_bytes(32767L, -32768L),
+    position: 0,
+  }
+  @debug.assert_eq(r_small.vector(SmallInt, 2), [Signed(32767L), Signed(-1L)])
+  let r_int : Reader = {
+    bytes: write_seq_bytes(-2147483648L, 2147483647L),
+    position: 0,
+  }
+  @debug.assert_eq(r_int.vector(Integer, 3), [
+    Signed(-2147483648L),
+    Signed(-1L),
+    Signed(2147483646L),
+  ])
+  let r_big : Reader = {
+    bytes: write_seq_bytes(-9223372036854775808L, 9223372036854775807L),
+    position: 0,
+  }
+  @debug.assert_eq(r_big.vector(BigInt, 3), [
+    Signed(-9223372036854775808L),
+    Signed(-1L),
+    Signed(9223372036854775806L),
+  ])
+  let r_zero_inc : Reader = { bytes: write_seq_bytes(42L, 0L), position: 0, }
+  @debug.assert_eq(r_zero_inc.vector(Integer, 3), [
+    Signed(42L),
+    Signed(42L),
+    Signed(42L),
+  ])
+  let r_zero_rows : Reader = { bytes: write_seq_bytes(127L, 1L), position: 0, }
+  @debug.assert_eq(r_zero_rows.vector(TinyInt, 0), [])
+
+  // SEQUENCE_VECTOR rejects non-signed integer types.
+  let seq_bytes = write_seq_bytes(0L, 1L)
+  for
+    bad_typ in [
+      UTinyInt,
+      USmallInt,
+      UInteger,
+      UBigInt,
+      Decimal(4, 0),
+      Date,
+      Time,
+      Timestamp,
+      Boolean,
+      Float,
+      Double,
+      Varchar,
+      Blob,
+      SqlNull,
+      List(Integer),
+      Struct([("a", Integer)]),
+    ] {
+    expect_vector_malformed(
+      seq_bytes, bad_typ, 2, "SEQUENCE_VECTOR is only supported for signed integer types",
+    )
+  }
+
+  // SEQUENCE_VECTOR rejects out-of-range start, increment, and overflowed steps (including Int64 wraparound).
+  let bad_seq_cases : Array[(Type, Int32, Int64, Int64)] = [
+    (TinyInt, 0, 128L, 1L),
+    (TinyInt, 0, -129L, 1L),
+    (TinyInt, 0, 0L, 128L),
+    (TinyInt, 0, 0L, -129L),
+    (TinyInt, 2, 127L, 1L),
+    (SmallInt, 2, -32768L, -1L),
+    (Integer, 2, 2147483647L, 1L),
+    (BigInt, 2, 9223372036854775807L, 1L),
+    (BigInt, 2, -9223372036854775808L, -1L),
+    (BigInt, 4, -9223372036854775808L, 9223372036854775807L),
+  ]
+  for item in bad_seq_cases {
+    expect_vector_malformed(
+      write_seq_bytes(item.2, item.3),
+      item.0,
+      item.1,
+      "SEQUENCE_VECTOR value out of range",
+    )
+  }
+  // Truncated / malformed field framing in SEQUENCE_VECTOR.
+  let missing_92 : Writer = { bytes: [], }
+  missing_92.index_field(90, 4UL)
+  missing_92.field(91)
+  missing_92.sleb(0L)
+  missing_92.field(end_object)
+  expect_vector_malformed(
+    Bytes::from_array(missing_92.bytes),
+    Integer,
+    1,
+    "expected property 92",
+  )
+
+  // DICTIONARY_VECTOR boundary & error cases:
+  // rows == 0 && dict_count == 0 -> []; rows == 0 && dict_count > 0 -> [] consuming dict payload.
+  let dict_0_0 : Writer = { bytes: [], }
+  dict_0_0.index_field(90, 3UL)
+  dict_0_0.index_field(91, 0UL)
+  dict_0_0.index_field(92, 0UL)
+  dict_0_0.vector(Integer, [])
+  let r_dict_0_0 : Reader = {
+    bytes: Bytes::from_array(dict_0_0.bytes),
+    position: 0,
+  }
+  @debug.assert_eq(r_dict_0_0.vector(Integer, 0), [])
+  assert_eq(r_dict_0_0.position, dict_0_0.bytes.length())
+
+  let dict_0_2 : Writer = { bytes: [], }
+  dict_0_2.index_field(90, 3UL)
+  dict_0_2.index_field(91, 0UL)
+  dict_0_2.index_field(92, 2UL)
+  dict_0_2.vector(Integer, [Signed(10L), Signed(20L)])
+  let r_dict_0_2 : Reader = {
+    bytes: Bytes::from_array(dict_0_2.bytes),
+    position: 0,
+  }
+  @debug.assert_eq(r_dict_0_2.vector(Integer, 0), [])
+  assert_eq(r_dict_0_2.position, dict_0_2.bytes.length())
+
+  // rows == 1 && dict_count == 0 -> Malformed index out of range.
+  let dict_1_0 : Writer = { bytes: [], }
+  dict_1_0.index_field(90, 3UL)
+  dict_1_0.field(91)
+  dict_1_0.blob(sel_u32_bytes([0])[:])
+  dict_1_0.index_field(92, 0UL)
+  dict_1_0.vector(Integer, [])
+  expect_vector_malformed(
+    Bytes::from_array(dict_1_0.bytes),
+    Integer,
+    1,
+    "dictionary selection index out of range",
+  )
+
+  // Wrong sel_vector size (3 bytes instead of 4, and 8 bytes instead of 4).
+  for bad_sel in [b"\x00\x00\x00", b"\x00\x00\x00\x00\x00\x00\x00\x00"] {
+    let w : Writer = { bytes: [], }
+    w.index_field(90, 3UL)
+    w.field(91)
+    w.blob(bad_sel[:])
+    w.index_field(92, 1UL)
+    w.vector(Integer, [Signed(1L)])
+    expect_vector_malformed(
+      Bytes::from_array(w.bytes),
+      Integer,
+      1,
+      "incorrect dictionary selection vector size",
+    )
+  }
+
+  // Selection index out of range (idx == dict_count, and idx = 0xffffffffU).
+  for bad_idx in [1, -1] {
+    let w : Writer = { bytes: [], }
+    w.index_field(90, 3UL)
+    w.field(91)
+    w.blob(sel_u32_bytes([bad_idx])[:])
+    w.index_field(92, 1UL)
+    w.vector(Integer, [Signed(1L)])
+    expect_vector_malformed(
+      Bytes::from_array(w.bytes),
+      Integer,
+      1,
+      "dictionary selection index out of range",
+    )
+  }
+
+  // dict_count > max_cells -> Limit.
+  let dict_too_many : Writer = { bytes: [], }
+  dict_too_many.index_field(90, 3UL)
+  dict_too_many.index_field(91, 0UL)
+  dict_too_many.index_field(92, (max_cells + 1).to_uint64())
+  expect_vector_limit(
+    Bytes::from_array(dict_too_many.bytes),
+    Integer,
+    0,
+    max_cells,
+  )
+
+  // Inline dict payload must not wrap another field 90 encoding header.
+  let nested_90 : Writer = { bytes: [], }
+  nested_90.index_field(90, 3UL)
+  nested_90.field(91)
+  nested_90.blob(sel_u32_bytes([0, 0, 0, 0])[:])
+  nested_90.index_field(92, 1UL)
+  nested_90.index_field(90, 0UL)
+  write_flat_vector(nested_90, Integer, [Signed(1L)])
+  expect_vector_malformed(
+    Bytes::from_array(nested_90.bytes),
+    Integer,
+    4,
+    "expected property 100",
+  )
+
+  // Nested DICTIONARY_VECTOR inside STRUCT and SEQUENCE_VECTOR inside LIST + DICTIONARY_VECTOR inside CONSTANT_VECTOR.
+  let nested_dict_seq : Writer = { bytes: [], }
+  // Outer DICTIONARY_VECTOR (rows=4, dict_count=2, sel=[0, 1, 0, 1]) over STRUCT(a INTEGER, b VARCHAR)
+  nested_dict_seq.index_field(90, 3UL)
+  nested_dict_seq.field(91)
+  nested_dict_seq.blob(sel_u32_bytes([0, 1, 0, 1])[:])
+  nested_dict_seq.index_field(92, 2UL)
+  write_validity(nested_dict_seq, [true, true])
+  nested_dict_seq.index_field(103, 2UL)
+  // Field a: SEQUENCE_VECTOR (start=10, inc=5)
+  for b in write_seq_bytes(10L, 5L) {
+    nested_dict_seq.bytes.push(b)
+  }
+  // Field b: nested DICTIONARY_VECTOR (rows=2, dict_count=1, sel=[0, 0]) -> ["ok"]
+  nested_dict_seq.index_field(90, 3UL)
+  nested_dict_seq.field(91)
+  nested_dict_seq.blob(sel_u32_bytes([0, 0])[:])
+  nested_dict_seq.index_field(92, 1UL)
+  write_flat_vector(nested_dict_seq, Varchar, [Text("ok")])
+  nested_dict_seq.field(end_object)
+  let r_nds : Reader = {
+    bytes: Bytes::from_array(nested_dict_seq.bytes),
+    position: 0,
+  }
+  @debug.assert_eq(r_nds.vector(Struct([("a", Integer), ("b", Varchar)]), 4), [
+    Struct([Signed(10L), Text("ok")]),
+    Struct([Signed(15L), Text("ok")]),
+    Struct([Signed(10L), Text("ok")]),
+    Struct([Signed(15L), Text("ok")]),
+  ])
+}
+
+///|
+test "DICTIONARY_VECTOR exact weighted cell-budget accounting (DoS bombs, dead slots, high cardinality)" {
+  // 1. Dictionary-of-List DoS bomb: rows=2048, dict_count=1, list len=2000 -> 4,096,000 > max_cells -> Limit.
+  let dict_list_bomb = {
+    let w : Writer = { bytes: [], }
+    w.index_field(90, 3UL)
+    w.field(91)
+    w.blob(sel_u32_bytes(Array::make(2048, 0))[:])
+    w.index_field(92, 1UL)
+    write_list_header(w, [true], 2000UL, [(0UL, 2000UL)])
+    write_flat_vector(w, Integer, Array::make(2000, Value::Signed(1L)))
+    w.field(end_object)
+    Bytes::from_array(w.bytes)
+  }
+  expect_vector_limit(dict_list_bomb, List(Integer), 2048, max_cells)
+
+  // 2. Dictionary-of-Map DoS bomb: rows=2048, dict_count=1, map len=2000 -> Limit.
+  let dict_map_bomb = {
+    let w : Writer = { bytes: [], }
+    w.index_field(90, 3UL)
+    w.field(91)
+    w.blob(sel_u32_bytes(Array::make(2048, 0))[:])
+    w.index_field(92, 1UL)
+    write_list_header(w, [true], 2000UL, [(0UL, 2000UL)])
+    write_flat_vector(
+      w,
+      Struct([("key", Integer), ("value", Integer)]),
+      Array::make(2000, Value::Struct([Signed(1L), Signed(2L)])),
+    )
+    w.field(end_object)
+    Bytes::from_array(w.bytes)
+  }
+  expect_vector_limit(dict_map_bomb, Map(Integer, Integer), 2048, max_cells)
+
+  // 3. Dictionary-of-Struct weighted budget: rows=4, dict_count=1, 2 fields -> 4 + 4 + 4 = 12.
+  let dict_struct_small = {
+    let w : Writer = { bytes: [], }
+    w.index_field(90, 3UL)
+    w.field(91)
+    w.blob(sel_u32_bytes([0, 0, 0, 0])[:])
+    w.index_field(92, 1UL)
+    write_flat_vector(w, Struct([("a", Integer), ("b", Integer)]), [
+      Struct([Signed(1L), Signed(2L)]),
+    ])
+    Bytes::from_array(w.bytes)
+  }
+  let r_ds_ok : Reader = { bytes: dict_struct_small, position: 0, }
+  assert_eq(
+    r_ds_ok
+    .vector(Struct([("a", Integer), ("b", Integer)]), 4, budget=Ref(12))
+    .length(),
+    4,
+  )
+  expect_vector_limit(
+    dict_struct_small,
+    Struct([("a", Integer), ("b", Integer)]),
+    4,
+    11,
+  )
+
+  // 4. High-cardinality Dictionary-of-List MUST PASS (no false rejection):
+  // rows=2048, dict_count=1000: slot 0 (list len 1) referenced 1049x, slots 1..999 (list len 1) referenced 1x each.
+  // Total materialized cells = 2048 + 2048 = 4096 <= max_cells.
+  let hi_card_sel = Array::makei(2048, i => if i < 1049 { 0 } else { i - 1048 })
+  let hi_card_entries = Array::makei(1000, j => (j.to_uint64(), 1UL))
+  let hi_card_bytes = {
+    let w : Writer = { bytes: [], }
+    w.index_field(90, 3UL)
+    w.field(91)
+    w.blob(sel_u32_bytes(hi_card_sel)[:])
+    w.index_field(92, 1000UL)
+    write_list_header(w, Array::make(1000, true), 1000UL, hi_card_entries)
+    write_flat_vector(
+      w,
+      Integer,
+      Array::makei(1000, j => Value::Signed(j.to_int64())),
+    )
+    w.field(end_object)
+    Bytes::from_array(w.bytes)
+  }
+  let r_hc : Reader = { bytes: hi_card_bytes, position: 0, }
+  let hc_vals = r_hc.vector(List(Integer), 2048, budget=Ref(4096))
+  assert_eq(hc_vals.length(), 2048)
+  @debug.assert_eq(hc_vals[0], List([Signed(0L)]))
+  @debug.assert_eq(hc_vals[2047], List([Signed(999L)]))
+  expect_vector_limit(hi_card_bytes, List(Integer), 2048, 4095)
+
+  // 5. Unreferenced dead dict slots budget bypass prevented:
+  // Scalar: rows=1, dict_count=10, sel=[0] -> 1 + 9 unref = 10 cells.
+  let dead_scalar = {
+    let w : Writer = { bytes: [], }
+    w.index_field(90, 3UL)
+    w.field(91)
+    w.blob(sel_u32_bytes([0])[:])
+    w.index_field(92, 10UL)
+    write_flat_vector(w, Integer, Array::make(10, Value::Signed(7L)))
+    Bytes::from_array(w.bytes)
+  }
+  let r_ds : Reader = { bytes: dead_scalar, position: 0, }
+  @debug.assert_eq(r_ds.vector(Integer, 1, budget=Ref(10)), [Signed(7L)])
+  expect_vector_limit(dead_scalar, Integer, 1, 9)
+
+  // List with unreferenced dead dict slot carrying 100 child elements: 1 + 1 unref + 100 list_size = 102 cells.
+  let dead_list = {
+    let w : Writer = { bytes: [], }
+    w.index_field(90, 3UL)
+    w.field(91)
+    w.blob(sel_u32_bytes([0])[:])
+    w.index_field(92, 2UL)
+    write_list_header(w, [true, true], 100UL, [(0UL, 0UL), (0UL, 100UL)])
+    write_flat_vector(w, Integer, Array::make(100, Value::Signed(1L)))
+    w.field(end_object)
+    Bytes::from_array(w.bytes)
+  }
+  let r_dl : Reader = { bytes: dead_list, position: 0, }
+  @debug.assert_eq(r_dl.vector(List(Integer), 1, budget=Ref(102)), [List([])])
+  expect_vector_limit(dead_list, List(Integer), 1, 101)
+
+  // 6. Nested CONSTANT_VECTOR (2048) -> STRUCT -> DICTIONARY_VECTOR (dict=1) -> LIST (len 500) -> Limit!
+  let const_struct_dict_bomb = {
+    let w : Writer = { bytes: [], }
+    w.index_field(90, 2UL)
+    write_validity(w, [true])
+    w.index_field(103, 1UL)
+    w.index_field(90, 3UL)
+    w.field(91)
+    w.blob(sel_u32_bytes([0])[:])
+    w.index_field(92, 1UL)
+    write_list_header(w, [true], 500UL, [(0UL, 500UL)])
+    write_flat_vector(w, Integer, Array::make(500, Value::Signed(1L)))
+    w.field(end_object)
+    w.field(end_object)
+    Bytes::from_array(w.bytes)
+  }
+  expect_vector_limit(
+    const_struct_dict_bomb,
+    Struct([("xs", List(Integer))]),
+    2048,
+    max_cells,
+  )
+}
+
+///|
+test "Writer sequence/dictionary compression selection, -0.0 preservation, and budget enforcement" {
+  // Sequence compression selected for TinyInt/SmallInt/Integer/BigInt when length >= 4 and nonzero step.
+  for
+    item in [
+      (
+        Type::TinyInt,
+        [Value::Signed(-10L), Signed(-5L), Signed(0L), Signed(5L)],
+      ),
+      (SmallInt, [Signed(100L), Signed(90L), Signed(80L), Signed(70L)]),
+      (Integer, [Signed(-2L), Signed(0L), Signed(2L), Signed(4L)]),
+      (
+        BigInt,
+        [
+          Signed(-9223372036854775808L),
+          Signed(-4611686018427387904L),
+          Signed(0L),
+          Signed(4611686018427387904L),
+        ],
+      ),
+    ] {
+    let w : Writer = { bytes: [], }
+    w.vector(item.0, item.1)
+    assert_eq(w.bytes[0], b'\x5a')
+    assert_eq(w.bytes[1], b'\x00')
+    assert_eq(w.bytes[2], b'\x04')
+    round_trip_message(single_column_message(item.0, item.1))
+  }
+
+  // Sequence compression skipped on length < 4, unsigned types, zero step (uses dict), or NULL present (uses dict).
+  let short_w : Writer = { bytes: [], }
+  short_w.vector(Integer, [Signed(1L), Signed(2L), Signed(3L)])
+  assert_eq(short_w.bytes[0], b'\x64') // flat field 100
+
+  let uint_seq_w : Writer = { bytes: [], }
+  uint_seq_w.vector(UInteger, [
+    Unsigned(1UL),
+    Unsigned(2UL),
+    Unsigned(3UL),
+    Unsigned(4UL),
+  ])
+  assert_eq(uint_seq_w.bytes[0], b'\x64') // 4 distinct values -> flat
+
+  let zero_step_w : Writer = { bytes: [], }
+  zero_step_w.vector(Integer, [Signed(5L), Signed(5L), Signed(5L), Signed(5L)])
+  assert_eq(zero_step_w.bytes[0], b'\x5a')
+  assert_eq(zero_step_w.bytes[2], b'\x03') // dictionary!
+
+  let seq_with_null_w : Writer = { bytes: [], }
+  seq_with_null_w.vector(Integer, [
+    Signed(1L),
+    Null,
+    Signed(1L),
+    Null,
+    Signed(1L),
+  ])
+  assert_eq(seq_with_null_w.bytes[0], b'\x5a')
+  assert_eq(seq_with_null_w.bytes[2], b'\x03')
+
+  // Dictionary compression selected for low cardinality, skipped for Float/Double/SqlNull and dict*2 >= len.
+  for
+    item in [
+      (
+        Type::Varchar,
+        [
+          Value::Text("a"),
+          Null,
+          Text("a"),
+          Null,
+          Text("b"),
+          Text("a"),
+          Text("a"),
+        ],
+      ),
+      (
+        Decimal(4, 2),
+        [
+          Decimal(0L, 1234UL),
+          Decimal(0L, 1234UL),
+          Decimal(0L, 1234UL),
+          Decimal(0L, 1234UL),
+        ],
+      ),
+      (
+        List(Integer),
+        [
+          List([Signed(1L), Signed(2L)]),
+          Null,
+          List([Signed(1L), Signed(2L)]),
+          Null,
+          List([Signed(1L), Signed(2L)]),
+        ],
+      ),
+      (
+        Struct([("k", Varchar), ("v", Integer)]),
+        [
+          Struct([Text("x"), Signed(1L)]),
+          Struct([Text("x"), Signed(1L)]),
+          Struct([Text("x"), Signed(1L)]),
+          Struct([Text("x"), Signed(1L)]),
+        ],
+      ),
+    ] {
+    let w : Writer = { bytes: [], }
+    w.vector(item.0, item.1)
+    assert_eq(w.bytes[0], b'\x5a')
+    assert_eq(w.bytes[2], b'\x03')
+    round_trip_message(single_column_message(item.0, item.1))
+  }
+
+  for
+    flat_item in [
+      (Type::Float, [Value::Float(1.0), Float(1.0), Float(1.0), Float(1.0)]),
+      (Double, [Double(1.0), Double(1.0), Double(1.0), Double(1.0)]),
+      (SqlNull, [Null, Null, Null, Null]),
+      (Integer, [Signed(1L), Signed(2L), Signed(1L), Signed(2L)]), // 2 * 2 >= 4 -> flat
+      (Varchar, [Value::Text("a"), Null, Text("a"), Null, Text("b"), Text("a")]), // 3 * 2 >= 6 -> flat
+    ] {
+    let w : Writer = { bytes: [], }
+    w.vector(flat_item.0, flat_item.1)
+    assert_eq(w.bytes[0], b'\x64')
+    round_trip_message(single_column_message(flat_item.0, flat_item.1))
+  }
+
+  // -0.0 vs +0.0 sign bit preserved inside dictionary-compressed Struct and List!
+  let f_neg0 : Float = -0.0
+  let f_pos0 : Float = 0.0
+  let d_neg0 : Double = -0.0
+  let d_pos0 : Double = 0.0
+  let neg0_struct_msg = single_column_message(
+    Struct([("f", Float), ("d", Double)]),
+    [
+      Struct([Float(f_neg0), Double(d_neg0)]),
+      Struct([Float(f_pos0), Double(d_pos0)]),
+      Struct([Float(f_neg0), Double(d_neg0)]),
+      Struct([Float(f_pos0), Double(d_pos0)]),
+      Struct([Float(f_neg0), Double(d_neg0)]),
+    ],
+  )
+  let decoded_neg0 = decode(encode(neg0_struct_msg))
+  guard decoded_neg0.body
+    is Prepared(
+      {
+        chunks: [
+          {
+            columns: [
+              [
+                Struct([Float(f0), Double(d0)]),
+                Struct([Float(f1), Double(d1)]),
+                ..,
+              ],
+            ],
+            ..
+          },
+        ],
+        ..
+      },
+      _,
+    ) else {
+    fail("unexpected decoded neg0 shape")
+  }
+  assert_eq(f0.reinterpret_as_uint(), 0x80000000U)
+  assert_eq(d0.reinterpret_as_uint64(), 0x8000000000000000UL)
+  assert_eq(f1.reinterpret_as_uint(), 0U)
+  assert_eq(d1.reinterpret_as_uint64(), 0UL)
+
+  // Writer budget enforces materialized weighted cells even when dictionary-compressed!
+  let giant_repeated_list = Value::List(Array::make(200000, Value::Signed(1L)))
+  let over_budget_encode = Ok(
+    encode(
+      single_column_message(List(Integer), [
+        giant_repeated_list, giant_repeated_list, giant_repeated_list, giant_repeated_list,
+      ]),
+    ),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(over_budget_encode is Err(Limit(_)))
+}
