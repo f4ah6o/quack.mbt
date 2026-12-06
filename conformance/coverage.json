@@ -293,13 +293,25 @@
     {
       "category": "transport",
       "id": "WebSocket and QMux",
-      "status": "unimplemented",
-      "reference": "Alternative encapsulations",
-      "implementation": null,
-      "targets": [],
-      "fixtures": [],
-      "directions": [],
-      "limitations": "Both transports are optional."
+      "status": "verified",
+      "reference": "RFC 6455 binary framing and QMux multiplexed bounded credit flow control",
+      "implementation": "src/transport/{ws,qmux}.mbt, src/native_http/ws.mbt, web/transports.js",
+      "targets": [
+        "js",
+        "wasm-gc",
+        "native"
+      ],
+      "fixtures": [
+        "src/transport/ws_qmux_test.mbt",
+        "tests/browser.mjs",
+        "scripts/bench-transports.mjs"
+      ],
+      "directions": [
+        "MoonBit ↔ MoonBit (js, wasm-gc, native)",
+        "MoonBit native WebSocket/QMux loopback",
+        "Chromium JS and Wasm-GC → WebSocket and WebSocket+QMux loopback"
+      ],
+      "limitations": "Both transports are optional and carry unmodified Quack v3 wire bytes with QMux stream IDs independent from Quack connection_id. Static-origin browser modes require no WebSocket server. Upstream DuckDB v2.0.1 exposes HTTP only."
     },
     {
       "category": "sql",

@@ -44,4 +44,18 @@ python3 scripts/oracle.py /path/to/duckdb-v2.0.1 \
   _build/native/debug/build/f4ah6o/quack/native_cli/native_cli.exe
 ```
 
-The upstream harness runs DuckDB as both peer roles and saves HTTP request and response bodies in `test-results/oracle/`. The native executable accepts `QUACK_TOKEN` for its loopback server and client. Run `python3 scripts/report.py` to render the machine-readable ledger.
+The upstream harness runs DuckDB as both peer roles and saves HTTP request and response bodies in `test-results/oracle/`. The native executable accepts `QUACK_TOKEN` for its loopback server and client (`serve`, `query`, `query-ws`, `query-qmux`, and `bench`). Run `python3 scripts/report.py` to render the machine-readable ledger.
+
+## Optional WebSocket & QMux transports
+
+Optional WebSocket (`/quack/ws`) and QMux-over-WebSocket (`/quack/qmux`) transports carry unmodified Quack v3 wire bytes with QMux stream IDs kept independent from Quack `connection_id` and bounded credit/window flow control (`WINDOW_UPDATE`). Browser-local execution (`Local loopback`, `BroadcastChannel`, and `SharedWorker`) continues to require only a static origin with no WebSocket server.
+
+Run the per-layer transport benchmarks (`Memory`, `HTTP`, `WebSocket`, `WebSocket+QMux` across scalar, columnar, and bounded backpressure workloads):
+
+```sh
+moon build --target native src/native_cli
+node scripts/bench-transports.mjs
+```
+
+See [Transport Layer Benchmarks](docs/benchmarks.md) for the full measured byte-count, latency, and memory tables (e.g., scalar wire overhead drops from `246.95%` on HTTP to `4.88%` on WebSocket, and bounded 4 KiB-window QMux columnar streaming adds `1.82%` wire overhead at a flat `9.25 MiB` Peak RSS).
+

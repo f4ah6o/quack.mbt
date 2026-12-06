@@ -1,5 +1,11 @@
 import {loadCore, serve, httpExchange} from './runtime.js';
-import {attachPort, connectTransport, startTabServer} from './transports.js';
+import {
+  attachPort,
+  connectTransport,
+  connectWsTransport,
+  connectQMuxWsTransport,
+  startTabServer,
+} from './transports.js';
 
 const get = id => document.getElementById(id);
 const mode = get('mode');
@@ -12,9 +18,13 @@ const responses = {2: 'CONNECTED', 4: 'PREPARED', 8: 'FETCHED', 10: 'SUCCESS', 1
 let active = null;
 let busy = false;
 
+function isUpstreamMode(value) {
+  return value === 'remote' || value === 'ws' || value === 'qmux';
+}
+
 function modeFields() {
   get('room-field').hidden = !['server', 'client'].includes(mode.value);
-  get('endpoint-field').hidden = get('token-field').hidden = mode.value !== 'remote';
+  get('endpoint-field').hidden = get('token-field').hidden = !isUpstreamMode(mode.value);
   get('worker-target-field').hidden = mode.value !== 'worker';
   get('connect').textContent = mode.value === 'server' ? 'Start database' : 'Connect';
 }
@@ -132,9 +142,25 @@ get('connect').onclick = () => run(async () => {
         session.transport = 'Quack HTTP';
         session.exchange = bytes => httpExchange(get('endpoint').value, bytes);
         break;
+      case 'ws': {
+        const link = connectWsTransport(get('endpoint').value, {onLost: lost});
+        session.close = link.close;
+        session.transport = 'Quack WebSocket';
+        await link.ready;
+        session.exchange = link.exchange;
+        break;
+      }
+      case 'qmux': {
+        const link = connectQMuxWsTransport(get('endpoint').value, {onLost: lost});
+        session.close = link.close;
+        session.transport = 'Quack WebSocket+QMux';
+        await link.ready;
+        session.exchange = link.exchange;
+        break;
+      }
       default: await setupLocal(session);
     }
-    await exchange(0, mode.value === 'remote' ? get('token').value : '');
+    await exchange(0, isUpstreamMode(mode.value) ? get('token').value : '');
     status.textContent = `Connected · ${session.transport} · ${session.target}`;
     session.timer = setInterval(() => run(() => exchange(3)), 8000);
   } catch (problem) {
