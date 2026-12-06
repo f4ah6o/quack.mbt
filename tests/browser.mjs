@@ -418,7 +418,7 @@ try {
         try {
           const host = await cancelCtx.newPage();
           const guest = await cancelCtx.newPage();
-          await host.goto(`${url}/?stepDelayMs=40`);
+          await host.goto(`${url}/?stepDelayMs=100`);
           await guest.goto(url);
           await host.selectOption('#mode', 'server');
           await host.selectOption('#target', server);
@@ -518,7 +518,7 @@ try {
     const workerCancelCtx = await browser.newContext();
     try {
       const page = await workerCancelCtx.newPage();
-      await page.goto(`${url}/?stepDelayMs=40`);
+      await page.goto(`${url}/?stepDelayMs=100`);
       const shared = await page.evaluate(() => typeof SharedWorker === 'function');
       await page.selectOption('#mode', 'worker');
       await page.selectOption('#target', 'js');
@@ -543,7 +543,7 @@ try {
     const localCtx = await browser.newContext();
     try {
       const page = await localCtx.newPage();
-      await page.goto(`${url}/?stepDelayMs=40`);
+      await page.goto(`${url}/?stepDelayMs=100`);
       await page.selectOption('#mode', 'local');
       await page.selectOption('#target', 'wasm-gc');
       await page.click('#connect');

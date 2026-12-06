@@ -44,7 +44,7 @@ pub(all) enum ExchangeStep {
 ///|
 priv struct RetainedBatch {
   chunk : @codec.Chunk
-  estimated_bytes : Int32
+  estimated_bytes : Int64
 }
 
 ///|
@@ -56,7 +56,7 @@ priv struct Stream {
   mut acknowledged : UInt64
   mut next_batch_index : UInt64
   mut exhausted : Bool
-  mut buffered_bytes : Int32
+  mut buffered_bytes : Int64
   mut last_used_ms : Int64
 }
 
@@ -82,8 +82,8 @@ struct Server {
   connection_id : () -> String
   limits : ServerLimits
   sessions : Map[String, Session]
-  mut total_buffered_bytes : Int32
-  mut peak_buffered_bytes : Int32
+  mut total_buffered_bytes : Int64
+  mut peak_buffered_bytes : Int64
   mut total_retained_batches : Int32
   mut peak_retained_batches : Int32
   mut backpressure_rejections : Int64
@@ -130,14 +130,25 @@ pub fn Server::new(
     connection_id,
     limits,
     sessions: {},
-    total_buffered_bytes: 0,
-    peak_buffered_bytes: 0,
+    total_buffered_bytes: 0L,
+    peak_buffered_bytes: 0L,
     total_retained_batches: 0,
     peak_retained_batches: 0,
     backpressure_rejections: 0L,
     cancelled_queries: 0L,
     expired_sessions: 0L,
     expired_streams: 0L,
+  }
+}
+
+///|
+fn clamp_i32(value : Int64) -> Int32 {
+  if value <= 0L {
+    0
+  } else if value >= 2147483647L {
+    2147483647
+  } else {
+    value.to_int()
   }
 }
 
@@ -152,8 +163,8 @@ pub fn Server::stats(self : Server) -> ServerStats {
   {
     active_sessions: self.sessions.length(),
     active_streams,
-    buffered_bytes: self.total_buffered_bytes,
-    peak_buffered_bytes: self.peak_buffered_bytes,
+    buffered_bytes: clamp_i32(self.total_buffered_bytes),
+    peak_buffered_bytes: clamp_i32(self.peak_buffered_bytes),
     retained_batches: self.total_retained_batches,
     peak_retained_batches: self.peak_retained_batches,
     backpressure_rejections: self.backpressure_rejections,
@@ -164,46 +175,33 @@ pub fn Server::stats(self : Server) -> ServerStats {
 }
 
 ///|
-fn saturating_add(a : Int32, b : Int32) -> Int32 {
-  let sum = a.to_int64() + b.to_int64()
-  if sum >= 2147483647L {
-    2147483647
-  } else if sum <= 0L {
-    0
-  } else {
-    sum.to_int()
-  }
-}
-
-///|
-fn estimate_value_bytes(value : @codec.Value) -> Int32 {
+fn estimate_value_bytes(value : @codec.Value) -> Int64 {
   match value {
-    Null | Boolean(_) => 1
-    Float(_) => 4
-    Signed(_) | Unsigned(_) | Double(_) => 8
-    Decimal(_, _) | Interval(_, _, _) => 16
-    Text(text) =>
-      saturating_add(8, saturating_add(text.length(), text.length()))
-    Binary(bytes) => saturating_add(8, bytes.length())
+    Null | Boolean(_) => 1L
+    Float(_) => 4L
+    Signed(_) | Unsigned(_) | Double(_) => 8L
+    Decimal(_, _) | Interval(_, _, _) => 16L
+    Text(text) => 8L + text.length().to_int64() * 2L
+    Binary(bytes) => 8L + bytes.length().to_int64()
     List(items) => {
-      let mut total = 16
+      let mut total = 16L
       for item in items {
-        total = saturating_add(total, estimate_value_bytes(item))
+        total += estimate_value_bytes(item)
       }
       total
     }
     Struct(fields) => {
-      let mut total = 16
+      let mut total = 16L
       for field in fields {
-        total = saturating_add(total, estimate_value_bytes(field))
+        total += estimate_value_bytes(field)
       }
       total
     }
     Map(entries) => {
-      let mut total = 16
+      let mut total = 16L
       for entry in entries {
-        total = saturating_add(total, estimate_value_bytes(entry.0))
-        total = saturating_add(total, estimate_value_bytes(entry.1))
+        total += estimate_value_bytes(entry.0)
+        total += estimate_value_bytes(entry.1)
       }
       total
     }
@@ -211,11 +209,11 @@ fn estimate_value_bytes(value : @codec.Value) -> Int32 {
 }
 
 ///|
-fn estimate_chunk_bytes(chunk : @codec.Chunk) -> Int32 {
-  let mut total = 64
+fn estimate_chunk_bytes(chunk : @codec.Chunk) -> Int64 {
+  let mut total = 64L
   for column in chunk.columns {
     for value in column {
-      total = saturating_add(total, estimate_value_bytes(value))
+      total += estimate_value_bytes(value)
     }
   }
   total
@@ -247,7 +245,7 @@ fn Server::free_stream(self : Server, session : Session) -> Unit {
     self.total_buffered_bytes -= stream.buffered_bytes
     self.total_retained_batches -= stream.retained.length()
     stream.retained.clear()
-    stream.buffered_bytes = 0
+    stream.buffered_bytes = 0L
     session.stream = None
   }
 }
@@ -260,11 +258,8 @@ fn Server::retain_batch(
 ) -> Unit {
   let estimated_bytes = estimate_chunk_bytes(chunk)
   stream.retained.push({ chunk, estimated_bytes, })
-  stream.buffered_bytes = saturating_add(stream.buffered_bytes, estimated_bytes)
-  self.total_buffered_bytes = saturating_add(
-    self.total_buffered_bytes,
-    estimated_bytes,
-  )
+  stream.buffered_bytes += estimated_bytes
+  self.total_buffered_bytes += estimated_bytes
   self.total_retained_batches += 1
   if self.total_buffered_bytes > self.peak_buffered_bytes {
     self.peak_buffered_bytes = self.total_buffered_bytes
@@ -318,7 +313,7 @@ fn Server::attach_stream(
     acknowledged: 0UL,
     next_batch_index: 2UL,
     exhausted: false,
-    buffered_bytes: 0,
+    buffered_bytes: 0L,
     last_used_ms: now_ms,
   }
   self.retain_batch(stream, first_deferred)
@@ -549,6 +544,62 @@ fn rewrite_active_connections_sql(sql : String) -> String? {
           i += 1
         }
       }
+    } else if c == '$' {
+      // Dollar-quoted string literal: $$...$$ or $tag$...$tag$.
+      let mut tag_end = i + 1
+      let is_dollar_tag = if tag_end < n && chars[tag_end] == '$' {
+        true
+      } else if tag_end < n &&
+        (chars[tag_end].is_ascii_alphabetic() || chars[tag_end] == '_') {
+        let mut j = tag_end
+        while j < n &&
+              (
+                chars[j].is_ascii_alphabetic() ||
+                chars[j].is_ascii_digit() ||
+                chars[j] == '_'
+              ) {
+          j += 1
+        }
+        if j < n && chars[j] == '$' {
+          tag_end = j
+          true
+        } else {
+          false
+        }
+      } else {
+        false
+      }
+      if is_dollar_tag {
+        let tag_len = tag_end - (i + 1)
+        let mut close_start = -1
+        let mut k = tag_end + 1
+        while k < n && close_start < 0 {
+          if chars[k] == '$' &&
+            k + 1 + tag_len < n &&
+            chars[k + 1 + tag_len] == '$' {
+            let mut matched = true
+            for t in 0..<tag_len {
+              if chars[i + 1 + t] != chars[k + 1 + t] {
+                matched = false
+                break
+              }
+            }
+            if matched {
+              close_start = k
+              break
+            }
+          }
+          k += 1
+        }
+        let end = if close_start < 0 { n } else { close_start + tag_len + 2 }
+        while i < end {
+          sb.write_char(chars[i])
+          i += 1
+        }
+      } else {
+        sb.write_char(c)
+        i += 1
+      }
     } else if (i == 0 || !is_ident_char(chars[i - 1])) &&
       match_keyword_at(chars, i, target) {
       let mut j = i + target_len
@@ -642,6 +693,22 @@ fn Server::finalize_prepare(
   first_deferred : @codec.Chunk?,
   now_ms : Int64,
 ) -> Bytes raise @codec.WireError {
+  if first_deferred is Some(_) &&
+    self.sessions.get(connection) is Some(session) &&
+    session.token_gen == token_gen &&
+    self.total_buffered_bytes > 0L &&
+    self.total_buffered_bytes >=
+    self.limits.max_server_buffered_bytes.to_int64() {
+    stream.close()
+    session.cancel_token = None
+    session.query_state = "error"
+    self.backpressure_rejections += 1L
+    return @codec.encode(
+      failure(
+        "Out of Memory", "Result buffer limit exceeded; acknowledge earlier batches before fetching ahead",
+      ),
+    )
+  }
   let more = first_deferred is Some(_)
   let result : @codec.QueryResult = {
     types: stream.types(),
@@ -757,6 +824,21 @@ pub fn ExchangeJob::is_cancelled(self : ExchangeJob) -> Bool {
       } else {
         job.check_cancelled()
       }
+  }
+}
+
+///|
+pub fn ExchangeJob::close(self : ExchangeJob) -> Unit {
+  if self.state is Prepare(job) && job.done_bytes is None {
+    job.token.cancel()
+    job.stream.close()
+    job.interrupted = true
+    job.done_bytes = Some(b"")
+    if job.server.sessions.get(job.connection) is Some(session) &&
+      session.token_gen == job.token_gen {
+      session.cancel_token = None
+      session.query_state = "cancelled"
+    }
   }
 }
 
@@ -986,8 +1068,10 @@ fn Server::fetch(
     if !stream.retained.is_empty() &&
       (
         stream.retained.length() >= self.limits.max_retained_batches ||
-        stream.buffered_bytes >= self.limits.max_stream_buffered_bytes ||
-        self.total_buffered_bytes >= self.limits.max_server_buffered_bytes
+        stream.buffered_bytes >=
+        self.limits.max_stream_buffered_bytes.to_int64() ||
+        self.total_buffered_bytes >=
+        self.limits.max_server_buffered_bytes.to_int64()
       ) {
       self.backpressure_rejections += 1L
       return failure(
@@ -1109,6 +1193,7 @@ pub fn Server::start_exchange(
     error => {
       if self.sessions.get(request.connection) is Some(session) {
         session.cancel_token = None
+        session.query_state = "error"
         self.free_stream(session)
       }
       encode_wire_error(error)

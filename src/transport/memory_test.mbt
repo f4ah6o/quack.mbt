@@ -1334,3 +1334,132 @@ test "quack_active_connections() visibility during steppable PREPARE and cross-c
   ).unwrap()
   @debug.assert_eq(after.chunks[0].columns, [[@codec.Text("finished")]])
 }
+
+///|
+test "large string buffer accounting never underflows, attach_stream enforces server limit, dollar quotes stay intact, and ExchangeJob::close cleans up" {
+  // 1. Reproduce Int32 overflow / underflow with multi-GiB estimated chunks across two sessions.
+  let next_id = Ref(0)
+  let big_limits : @server.ServerLimits = {
+    ..@server.ServerLimits::default(),
+    max_server_buffered_bytes: 2147483647,
+  }
+  let s_big = @server.Server::new(
+    "secret",
+    () => {
+      next_id.val += 1
+      "big-\{next_id.val}"
+    },
+    limits=big_limits,
+  )
+  let b1 = @client.Client::new()
+  let b2 = @client.Client::new()
+  ignore(@transport.exchange_memory(b1, s_big, b1.connect("secret"), 0L))
+  ignore(@transport.exchange_memory(b2, s_big, b2.connect("secret"), 1L))
+  let big_sql = "WITH c AS (SELECT repeat('a', 600000) AS s) SELECT c.s, t.i FROM c, range(2048) AS t(i)"
+  let r1 = @transport.exchange_memory(
+    b1,
+    s_big,
+    b1.query(big_sql, inline_rows=Some(0UL)),
+    2L,
+  ).unwrap()
+  assert_true(r1.more)
+  assert_true(s_big.stats().buffered_bytes > 0)
+  let r2 = Ok(
+    @transport.exchange_memory(
+      b2,
+      s_big,
+      b2.query(big_sql, inline_rows=Some(0UL)),
+      3L,
+    ),
+  ) catch {
+    e => Err(e)
+  }
+  guard r2 is Err(@client.Remote(r2_err)) else {
+    fail(
+      "expected second huge stream to be refused once server buffer >= limit",
+    )
+  }
+  assert_eq(r2_err.kind, "Out of Memory")
+  assert_eq(s_big.stats().backpressure_rejections, 1L)
+  assert_true(s_big.stats().buffered_bytes > 0)
+  ignore(@transport.exchange_memory(b1, s_big, b1.disconnect(), 4L))
+  ignore(@transport.exchange_memory(b2, s_big, b2.disconnect(), 5L))
+  assert_eq(s_big.stats().active_sessions, 0)
+  assert_eq(s_big.stats().active_streams, 0)
+  assert_eq(s_big.stats().retained_batches, 0)
+  assert_eq(s_big.stats().buffered_bytes, 0)
+
+  // 2. Normal-limit server rejects new stream attachment on PREPARE(inline_rows=0) once >= limit.
+  let cap_id = Ref(0)
+  let cap_server = @server.Server::new(
+    "secret",
+    () => {
+      cap_id.val += 1
+      "cap-\{cap_id.val}"
+    },
+    limits={
+      ..@server.ServerLimits::default(),
+      max_server_buffered_bytes: 16000,
+    },
+  )
+  let p1 = @client.Client::new()
+  let p2 = @client.Client::new()
+  ignore(@transport.exchange_memory(p1, cap_server, p1.connect("secret"), 0L))
+  ignore(@transport.exchange_memory(p2, cap_server, p2.connect("secret"), 1L))
+  ignore(
+    @transport.exchange_memory(
+      p1,
+      cap_server,
+      p1.query("SELECT i FROM range(4100) AS t(i)", inline_rows=Some(0UL)),
+      2L,
+    ),
+  )
+  let p2_res = Ok(
+    @transport.exchange_memory(
+      p2,
+      cap_server,
+      p2.query("SELECT i FROM range(4100) AS t(i)", inline_rows=Some(0UL)),
+      3L,
+    ),
+  ) catch {
+    e => Err(e)
+  }
+  guard p2_res is Err(@client.Remote(p2_err)) else {
+    fail("expected PREPARE attach backpressure refusal on saturated server")
+  }
+  assert_eq(p2_err.kind, "Out of Memory")
+
+  // 3. Dollar-quoted string containing quack_active_connections() is returned verbatim.
+  let dq = @transport.exchange_memory(
+    p2,
+    cap_server,
+    p2.query(
+      "SELECT $tag$quack_active_connections()$tag$ AS lit, $$quack_active_connections()$$ AS lit2",
+    ),
+    4L,
+  ).unwrap()
+  @debug.assert_eq(dq.chunks[0].columns, [
+    [@codec.Text("quack_active_connections()")],
+    [@codec.Text("quack_active_connections()")],
+  ])
+
+  // 4. ExchangeJob::close() aborts an in-flight stepped PREPARE and updates session state.
+  let req = p2.query(
+    "SELECT i FROM range(20000) AS t(i)",
+    inline_rows=Some(10000UL),
+  )
+  let job = cap_server.start_exchange(req, 5L)
+  assert_true(job.step(6L) is @server.Yield)
+  job.close()
+  assert_true(job.is_cancelled())
+  ignore(@transport.exchange_memory(p1, cap_server, p1.cancel(), 7L))
+  let st = @transport.exchange_memory(
+    p1,
+    cap_server,
+    p1.query(
+      "SELECT state FROM quack_active_connections() WHERE connection_id = 'cap-2'",
+    ),
+    8L,
+  ).unwrap()
+  @debug.assert_eq(st.chunks[0].columns, [[@codec.Text("cancelled")]])
+}

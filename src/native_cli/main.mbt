@@ -147,6 +147,7 @@ async fn main {
         address,
         bytes => {
           let job = server.start_exchange(bytes, @async.now())
+          defer job.close()
           let mut reply = b""
           while true {
             match job.step(@async.now()) {
