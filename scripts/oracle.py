@@ -227,7 +227,7 @@ def _tokenize_debug(text: str) -> list[tuple[str, Any]]:
         if ch.isspace():
             i += 1
             continue
-        if ch in "{}[]():,":
+        if ch in "{}[]():,=":
             tokens.append((ch, ch))
             i += 1
             continue
@@ -251,7 +251,7 @@ def _tokenize_debug(text: str) -> list[tuple[str, Any]]:
             i += 1
             tokens.append(("STR", "".join(chars)))
             continue
-        if ch == "-" or ch.isdigit():
+        if (ch == "-" and i + 1 < n and text[i + 1].isdigit()) or ch.isdigit():
             start = i
             if ch == "-":
                 i += 1
@@ -318,7 +318,16 @@ class _DebugParser:
                     if p[0] == ")":
                         self.pos += 1
                         break
-                    args.append(self.parse_value())
+                    if (
+                        p[0] == "IDENT"
+                        and self.pos + 1 < len(self.tokens)
+                        and self.tokens[self.pos + 1][0] == "="
+                    ):
+                        label = self.next()[1]
+                        self.expect("=")
+                        args.append(("kw", label, self.parse_value()))
+                    else:
+                        args.append(self.parse_value())
                     p = self.peek()
                     if p is not None and p[0] == ",":
                         self.pos += 1
@@ -389,22 +398,122 @@ def parse_all_moonbit_structs(text: str) -> list[dict[str, Any]]:
     return results
 
 
-def extract_integer_column(parsed: dict[str, Any], expected_name: str) -> list[int]:
-    assert parsed.get("names") == [expected_name], f"unexpected names: {parsed.get('names')}"
-    assert parsed.get("types") == ["Integer"], f"unexpected types: {parsed.get('types')}"
-    assert parsed.get("more") is False, f"unexpected more flag: {parsed.get('more')}"
-    values: list[int] = []
+def _unwrap_kw_or_pos(args: list[Any], names: tuple[str, ...]) -> list[Any]:
+    if args and all(isinstance(a, tuple) and len(a) == 3 and a[0] == "kw" for a in args):
+        by_name = {a[1]: a[2] for a in args}
+        return [by_name[n] for n in names]
+    return args
+
+
+def _match_moonbit_type(typ_node: Any, expected_wire: qw.LogicalType) -> None:
+    if expected_wire == qw.TYPE_INTEGER:
+        assert typ_node == "Integer", f"unexpected type {typ_node!r}, expected Integer"
+    elif expected_wire == qw.TYPE_VARCHAR:
+        assert typ_node == "Varchar", f"unexpected type {typ_node!r}, expected Varchar"
+    elif expected_wire == qw.TYPE_INTERVAL:
+        assert typ_node == "Interval", f"unexpected type {typ_node!r}, expected Interval"
+    elif expected_wire == qw.TYPE_SQLNULL:
+        assert typ_node in ("SqlNull", "Null"), f"unexpected type {typ_node!r}, expected SqlNull/Null"
+    elif isinstance(expected_wire, qw.DecimalType):
+        assert isinstance(typ_node, tuple) and typ_node[0] == "ctor" and typ_node[1] == "Decimal", (
+            f"unexpected type {typ_node!r}, expected Decimal({expected_wire.width}, {expected_wire.scale})"
+        )
+        args = _unwrap_kw_or_pos(typ_node[2], ("width", "scale"))
+        assert args == [expected_wire.width, expected_wire.scale], (
+            f"Decimal type mismatch: {args!r} != [{expected_wire.width}, {expected_wire.scale}]"
+        )
+    else:
+        raise AssertionError(f"unsupported expected type {expected_wire!r}")
+
+
+def _extract_moonbit_value(item: Any, wire_typ: qw.LogicalType) -> Any:
+    if item == "Null":
+        return None
+    if wire_typ == qw.TYPE_SQLNULL:
+        raise AssertionError(f"SQLNULL column must contain only Null, got {item!r}")
+    if wire_typ == qw.TYPE_INTEGER:
+        if isinstance(item, tuple) and item[0] == "ctor" and item[1] == "Signed" and len(item[2]) == 1:
+            return int(item[2][0])
+        raise AssertionError(f"expected Signed(int), got {item!r}")
+    if wire_typ == qw.TYPE_VARCHAR:
+        if isinstance(item, tuple) and item[0] == "ctor" and item[1] == "Text" and len(item[2]) == 1:
+            return str(item[2][0])
+        raise AssertionError(f"expected Text(str), got {item!r}")
+    if wire_typ == qw.TYPE_INTERVAL:
+        if not (isinstance(item, tuple) and item[0] == "ctor" and item[1] == "Interval"):
+            raise AssertionError(f"expected Interval(...), got {item!r}")
+        args = item[2]
+        if len(args) == 1 and isinstance(args[0], dict):
+            rec = args[0]
+            return qw.IntervalValue(int(rec["months"]), int(rec["days"]), int(rec["micros"]))
+        vals = _unwrap_kw_or_pos(args, ("months", "days", "micros"))
+        assert len(vals) == 3 and all(isinstance(v, int) for v in vals), f"invalid Interval args {args!r}"
+        return qw.IntervalValue(vals[0], vals[1], vals[2])
+    if isinstance(wire_typ, qw.DecimalType):
+        if isinstance(item, tuple) and item[0] == "ctor":
+            ctor, args = item[1], item[2]
+            if ctor == "Decimal":
+                if args and all(isinstance(a, tuple) and len(a) == 3 and a[0] == "kw" for a in args):
+                    kw = {a[1]: a[2] for a in args}
+                    if "scale" in kw:
+                        assert kw["scale"] == wire_typ.scale, f"Decimal scale mismatch {kw!r}"
+                    if "unscaled" in kw and isinstance(kw["unscaled"], int):
+                        return int(kw["unscaled"])
+                    if "upper" in kw and "lower" in kw:
+                        return (int(kw["upper"]) << 64) | int(kw["lower"])
+                elif len(args) == 1 and isinstance(args[0], int):
+                    return int(args[0])
+                elif len(args) == 1 and isinstance(args[0], str):
+                    return qw.decimal_to_unscaled(args[0], wire_typ.width, wire_typ.scale)
+                elif len(args) == 2 and isinstance(args[0], int) and isinstance(args[1], int):
+                    upper = int(args[0])
+                    lower = int(args[1])
+                    assert -(1 << 63) <= upper < (1 << 63), f"Decimal upper out of Int64 range: {upper}"
+                    assert 0 <= lower < (1 << 64), f"Decimal lower out of UInt64 range: {lower}"
+                    return (upper << 64) + lower
+            elif ctor == "Signed" and len(args) == 1 and isinstance(args[0], int) and wire_typ.width <= 18:
+                return int(args[0])
+            elif ctor == "Int128" and len(args) == 2 and all(isinstance(v, int) for v in args):
+                return (int(args[0]) << 64) | int(args[1])
+        raise AssertionError(f"unexpected Decimal value debug repr {item!r}")
+    raise AssertionError(f"unsupported wire type {wire_typ!r}")
+
+
+def extract_moonbit_columns(
+    parsed: dict[str, Any],
+    *,
+    expected_names: list[str],
+    expected_types: list[qw.LogicalType],
+    expected_more: bool = False,
+) -> list[list[Any]]:
+    assert parsed.get("names") == expected_names, f"unexpected names: {parsed.get('names')} != {expected_names}"
+    raw_types = parsed.get("types")
+    assert isinstance(raw_types, list) and len(raw_types) == len(expected_types), (
+        f"unexpected types: {raw_types!r}"
+    )
+    for got_t, exp_t in zip(raw_types, expected_types):
+        _match_moonbit_type(got_t, exp_t)
+    assert parsed.get("more") is expected_more, f"unexpected more flag: {parsed.get('more')}"
+
+    columns: list[list[Any]] = [[] for _ in expected_types]
     for chunk in parsed["chunks"]:
         rows = chunk["rows"]
         cols = chunk["columns"]
-        assert len(cols) == 1, f"expected 1 column, got {len(cols)}"
-        col = cols[0]
-        assert len(col) == rows, f"chunk row count mismatch: {len(col)} != {rows}"
-        for item in col:
-            if not (isinstance(item, tuple) and item[0] == "ctor" and item[1] == "Signed" and len(item[2]) == 1):
-                raise AssertionError(f"expected Signed(int), got {item!r}")
-            values.append(int(item[2][0]))
-    return values
+        assert len(cols) == len(expected_types), f"expected {len(expected_types)} columns, got {len(cols)}"
+        for idx, (col, typ) in enumerate(zip(cols, expected_types)):
+            assert len(col) == rows, f"chunk row count mismatch: {len(col)} != {rows}"
+            for item in col:
+                columns[idx].append(_extract_moonbit_value(item, typ))
+    return columns
+
+
+def extract_integer_column(parsed: dict[str, Any], expected_name: str) -> list[int]:
+    cols = extract_moonbit_columns(
+        parsed,
+        expected_names=[expected_name],
+        expected_types=[qw.TYPE_INTEGER],
+    )
+    return [int(v) for v in cols[0]]
 
 
 # ---------------------------------------------------------------------------
@@ -511,6 +620,7 @@ def run_scenario(
     direction: str,
     trace_dir: str | None,
     fn: Callable[[dict[str, Any]], dict[str, Any]],
+    success_status: str = "pass",
 ) -> None:
     details: dict[str, Any] = {}
     try:
@@ -521,11 +631,12 @@ def run_scenario(
             id=scenario_id,
             client_kind=client_kind,
             direction=direction,
-            status="pass",
+            status=success_status,
             trace_dir=trace_dir,
             details=details,
         )
-        print(f"[PASS] {scenario_id} ({client_kind})", flush=True)
+        label = "REFUSED" if success_status == "explicitly_refused" else "PASS"
+        print(f"[{label}] {scenario_id} ({client_kind})", flush=True)
     except Exception as exc:  # noqa: BLE001
         res = ScenarioResult(
             id=scenario_id,
@@ -1058,6 +1169,943 @@ def scenario_wire_to_moonbit_w2(moonbit_cli: str, out_dir: Path, env: dict[str, 
 
 
 # ---------------------------------------------------------------------------
+# Issue #3 PR 1: DECIMAL (16/32/64/128-bit), INTERVAL, standalone SQLNULL
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ScalarCase:
+    id: str
+    group: str
+    sql: str
+    names: list[str]
+    wire_types: list[qw.LogicalType]
+    duckdb_typeofs: list[str]
+    expected_columns: list[list[Any]]
+    expected_duckdb_exprs: list[list[str]]
+    expected_duckdb_texts: list[list[str]]
+    rows: int
+
+
+SCALAR_CASES: tuple[ScalarCase, ...] = (
+    ScalarCase(
+        id="decimal_4_2",
+        group="decimal",
+        sql=(
+            "SELECT v FROM (VALUES "
+            "(CAST('-99.99' AS DECIMAL(4,2))), "
+            "(CAST('0.00' AS DECIMAL(4,2))), "
+            "(CAST('99.99' AS DECIMAL(4,2))), "
+            "(NULL::DECIMAL(4,2))) AS t(v)"
+        ),
+        names=["v"],
+        wire_types=[qw.DecimalType(4, 2)],
+        duckdb_typeofs=["DECIMAL(4,2)"],
+        expected_columns=[[-9999, 0, 9999, None]],
+        expected_duckdb_exprs=[
+            [
+                "CAST('-99.99' AS DECIMAL(4,2))",
+                "CAST('0.00' AS DECIMAL(4,2))",
+                "CAST('99.99' AS DECIMAL(4,2))",
+                "NULL::DECIMAL(4,2)",
+            ]
+        ],
+        expected_duckdb_texts=[["-99.99", "0.00", "99.99", "NULL"]],
+        rows=4,
+    ),
+    ScalarCase(
+        id="decimal_9_4",
+        group="decimal",
+        sql=(
+            "SELECT v FROM (VALUES "
+            "(CAST('-99999.9999' AS DECIMAL(9,4))), "
+            "(CAST('0.0001' AS DECIMAL(9,4))), "
+            "(NULL::DECIMAL(9,4))) AS t(v)"
+        ),
+        names=["v"],
+        wire_types=[qw.DecimalType(9, 4)],
+        duckdb_typeofs=["DECIMAL(9,4)"],
+        expected_columns=[[-999999999, 1, None]],
+        expected_duckdb_exprs=[
+            [
+                "CAST('-99999.9999' AS DECIMAL(9,4))",
+                "CAST('0.0001' AS DECIMAL(9,4))",
+                "NULL::DECIMAL(9,4)",
+            ]
+        ],
+        expected_duckdb_texts=[["-99999.9999", "0.0001", "NULL"]],
+        rows=3,
+    ),
+    ScalarCase(
+        id="decimal_18_6",
+        group="decimal",
+        sql=(
+            "SELECT v FROM (VALUES "
+            "(CAST('-999999999999.999999' AS DECIMAL(18,6))), "
+            "(CAST('123456.789012' AS DECIMAL(18,6))), "
+            "(NULL::DECIMAL(18,6))) AS t(v)"
+        ),
+        names=["v"],
+        wire_types=[qw.DecimalType(18, 6)],
+        duckdb_typeofs=["DECIMAL(18,6)"],
+        expected_columns=[[-999999999999999999, 123456789012, None]],
+        expected_duckdb_exprs=[
+            [
+                "CAST('-999999999999.999999' AS DECIMAL(18,6))",
+                "CAST('123456.789012' AS DECIMAL(18,6))",
+                "NULL::DECIMAL(18,6)",
+            ]
+        ],
+        expected_duckdb_texts=[["-999999999999.999999", "123456.789012", "NULL"]],
+        rows=3,
+    ),
+    ScalarCase(
+        id="decimal_38_0",
+        group="decimal",
+        sql=(
+            "SELECT v FROM (VALUES "
+            "(CAST('-99999999999999999999999999999999999999' AS DECIMAL(38,0))), "
+            "(CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), "
+            "(NULL::DECIMAL(38,0))) AS t(v)"
+        ),
+        names=["v"],
+        wire_types=[qw.DecimalType(38, 0)],
+        duckdb_typeofs=["DECIMAL(38,0)"],
+        expected_columns=[
+            [
+                -99999999999999999999999999999999999999,
+                99999999999999999999999999999999999999,
+                None,
+            ]
+        ],
+        expected_duckdb_exprs=[
+            [
+                "CAST('-99999999999999999999999999999999999999' AS DECIMAL(38,0))",
+                "CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))",
+                "NULL::DECIMAL(38,0)",
+            ]
+        ],
+        expected_duckdb_texts=[
+            [
+                "-99999999999999999999999999999999999999",
+                "99999999999999999999999999999999999999",
+                "NULL",
+            ]
+        ],
+        rows=3,
+    ),
+    ScalarCase(
+        id="decimal_38_18",
+        group="decimal",
+        sql=(
+            "SELECT v FROM (VALUES "
+            "(CAST('-12345678901234567890.123456789012345678' AS DECIMAL(38,18))), "
+            "(CAST('0' AS DECIMAL(38,18))), "
+            "(NULL::DECIMAL(38,18))) AS t(v)"
+        ),
+        names=["v"],
+        wire_types=[qw.DecimalType(38, 18)],
+        duckdb_typeofs=["DECIMAL(38,18)"],
+        expected_columns=[[-12345678901234567890123456789012345678, 0, None]],
+        expected_duckdb_exprs=[
+            [
+                "CAST('-12345678901234567890.123456789012345678' AS DECIMAL(38,18))",
+                "CAST('0' AS DECIMAL(38,18))",
+                "NULL::DECIMAL(38,18)",
+            ]
+        ],
+        expected_duckdb_texts=[
+            [
+                "-12345678901234567890.123456789012345678",
+                "0.000000000000000000",
+                "NULL",
+            ]
+        ],
+        rows=3,
+    ),
+    ScalarCase(
+        id="decimal_38_18_empty",
+        group="decimal",
+        sql="SELECT CAST(0 AS DECIMAL(38,18)) AS d WHERE false",
+        names=["d"],
+        wire_types=[qw.DecimalType(38, 18)],
+        duckdb_typeofs=["DECIMAL(38,18)"],
+        expected_columns=[[]],
+        expected_duckdb_exprs=[[]],
+        expected_duckdb_texts=[[]],
+        rows=0,
+    ),
+    ScalarCase(
+        id="interval",
+        group="interval",
+        sql=(
+            "SELECT v FROM (VALUES "
+            "(INTERVAL '0 seconds'), "
+            "(INTERVAL '1 year 2 months 3 days 4 hours 5 minutes 6.000007 seconds'), "
+            "(INTERVAL '-2 months -5 days -123456 microseconds'), "
+            "(NULL::INTERVAL)) AS t(v)"
+        ),
+        names=["v"],
+        wire_types=[qw.TYPE_INTERVAL],
+        duckdb_typeofs=["INTERVAL"],
+        expected_columns=[
+            [
+                qw.IntervalValue(0, 0, 0),
+                qw.IntervalValue(14, 3, 14706000007),
+                qw.IntervalValue(-2, -5, -123456),
+                None,
+            ]
+        ],
+        expected_duckdb_exprs=[
+            [
+                "INTERVAL '0 seconds'",
+                "INTERVAL '1 year 2 months 3 days 4 hours 5 minutes 6.000007 seconds'",
+                "INTERVAL '-2 months -5 days -123456 microseconds'",
+                "NULL::INTERVAL",
+            ]
+        ],
+        expected_duckdb_texts=[
+            [
+                "00:00:00",
+                "1 year 2 months 3 days 04:05:06.000007",
+                "-2 months -5 days -00:00:00.123456",
+                "NULL",
+            ]
+        ],
+        rows=4,
+    ),
+    ScalarCase(
+        id="interval_empty",
+        group="interval",
+        sql="SELECT INTERVAL '0 seconds' AS iv WHERE false",
+        names=["iv"],
+        wire_types=[qw.TYPE_INTERVAL],
+        duckdb_typeofs=["INTERVAL"],
+        expected_columns=[[]],
+        expected_duckdb_exprs=[[]],
+        expected_duckdb_texts=[[]],
+        rows=0,
+    ),
+    ScalarCase(
+        id="sqlnull_single",
+        group="sqlnull",
+        sql="SELECT NULL AS nothing",
+        names=["nothing"],
+        wire_types=[qw.TYPE_SQLNULL],
+        duckdb_typeofs=['"NULL"'],
+        expected_columns=[[None]],
+        expected_duckdb_exprs=[["NULL"]],
+        expected_duckdb_texts=[["NULL"]],
+        rows=1,
+    ),
+    ScalarCase(
+        id="sqlnull_multi",
+        group="sqlnull",
+        sql="SELECT NULL AS nothing FROM range(3)",
+        names=["nothing"],
+        wire_types=[qw.TYPE_SQLNULL],
+        duckdb_typeofs=['"NULL"'],
+        expected_columns=[[None, None, None]],
+        expected_duckdb_exprs=[["NULL", "NULL", "NULL"]],
+        expected_duckdb_texts=[["NULL", "NULL", "NULL"]],
+        rows=3,
+    ),
+    ScalarCase(
+        id="sqlnull_mixed",
+        group="sqlnull",
+        sql="SELECT CAST(1 AS INTEGER) AS a, NULL AS nothing, 'x' AS s",
+        names=["a", "nothing", "s"],
+        wire_types=[qw.TYPE_INTEGER, qw.TYPE_SQLNULL, qw.TYPE_VARCHAR],
+        duckdb_typeofs=["INTEGER", '"NULL"', "VARCHAR"],
+        expected_columns=[[1], [None], ["x"]],
+        expected_duckdb_exprs=[["CAST(1 AS INTEGER)"], ["NULL"], ["'x'"]],
+        expected_duckdb_texts=[["1"], ["NULL"], ["x"]],
+        rows=1,
+    ),
+    ScalarCase(
+        id="sqlnull_empty",
+        group="sqlnull",
+        sql="SELECT NULL AS nothing WHERE false",
+        names=["nothing"],
+        wire_types=[qw.TYPE_SQLNULL],
+        duckdb_typeofs=['"NULL"'],
+        expected_columns=[[]],
+        expected_duckdb_exprs=[[]],
+        expected_duckdb_texts=[[]],
+        rows=0,
+    ),
+)
+
+
+def _scalar_cases_for(group: str) -> list[ScalarCase]:
+    return [c for c in SCALAR_CASES if c.group == group]
+
+
+def _flatten_prepared_and_fetched(
+    client: qw.QuackWireClient,
+    case: ScalarCase,
+    *,
+    inline_rows: int | None,
+) -> list[list[Any]]:
+    prep = client.prepare(case.sql, inline_rows=inline_rows)
+    assert isinstance(prep.response.body, qw.Prepared), (
+        f"{case.id} (inline_rows={inline_rows}) PREPARE failed: {prep.response.body!r}"
+    )
+    pb = prep.response.body
+    assert pb.names == case.names, f"{case.id} names {pb.names} != {case.names}"
+    assert pb.types == case.wire_types, f"{case.id} types {pb.types} != {case.wire_types}"
+
+    cols: list[list[Any]] = [[] for _ in case.wire_types]
+    for ch in pb.chunks:
+        assert ch.types == case.wire_types
+        for i, col in enumerate(ch.columns):
+            cols[i].extend(col)
+
+    if inline_rows == 0 and case.rows > 0:
+        assert pb.more is True, f"{case.id} expected more=True for inline_rows=0"
+        assert pb.chunks == [], f"{case.id} expected no inline chunks for inline_rows=0"
+
+    if pb.more:
+        batch_idx = 1
+        while True:
+            fx = client.fetch(pb.query_uuid, batch_idx, batch_idx - 1)
+            assert isinstance(fx.response.body, qw.Fetched), (
+                f"{case.id} FETCH({batch_idx}) failed: {fx.response.body!r}"
+            )
+            fb = fx.response.body
+            if fb.chunk_count == 0:
+                assert fb.batch_index is None and fb.total_batches == batch_idx - 1, fb
+                break
+            assert fb.batch_index == batch_idx, fb
+            for ch in fb.chunks:
+                assert ch.types == case.wire_types
+                for i, col in enumerate(ch.columns):
+                    cols[i].extend(col)
+            batch_idx += 1
+        ack = client.ack(pb.query_uuid)
+        assert isinstance(ack.response.body, qw.Success), ack.response.body
+    return cols
+
+
+def _assert_duckdb_quack_query(
+    duckdb_cli: str,
+    port: int,
+    query_arg: str,
+    case: ScalarCase,
+) -> None:
+    esc_q = query_arg.replace("'", "''")
+    desc_out = run(
+        duckdb_cli,
+        f"LOAD quack; DESCRIBE SELECT * FROM quack_query('quack:127.0.0.1:{port}', '{esc_q}', token = '{TOKEN}');",
+    )
+    got_schema = [(line.split("|")[0], line.split("|")[1]) for line in desc_out.splitlines() if line]
+    expected_schema = list(zip(case.names, case.duckdb_typeofs))
+    assert got_schema == expected_schema, f"{case.id} DESCRIBE {got_schema!r} != {expected_schema!r}"
+
+    if case.rows == 0:
+        cnt = run(
+            duckdb_cli,
+            f"LOAD quack; SELECT count(*) FROM quack_query('quack:127.0.0.1:{port}', '{esc_q}', token = '{TOKEN}');",
+        )
+        assert cnt == "0", f"{case.id} expected 0 rows, got {cnt!r}"
+        return
+
+    quoted_names = [f'"{n}"' for n in case.names]
+    exp_col_names = [f"__exp_{i}" for i in range(len(case.names))]
+    value_tuples = []
+    for r_idx in range(case.rows):
+        row_exprs = [str(r_idx)] + [case.expected_duckdb_exprs[c_idx][r_idx] for c_idx in range(len(case.names))]
+        value_tuples.append("(" + ", ".join(row_exprs) + ")")
+
+    check_selects = []
+    for c_idx, qname in enumerate(quoted_names):
+        ename = exp_col_names[c_idx]
+        check_selects.extend(
+            [
+                f"got.{qname}",
+                f"typeof(got.{qname})",
+                f"got.{qname} IS NULL",
+                f"got.{qname} IS NOT DISTINCT FROM expected.{ename}",
+            ]
+        )
+
+    sql = (
+        "LOAD quack;\n"
+        "WITH got AS (\n"
+        f"  SELECT row_number() OVER () - 1 AS __idx, {', '.join(quoted_names)}\n"
+        f"  FROM quack_query('quack:127.0.0.1:{port}', '{esc_q}', token = '{TOKEN}')\n"
+        "),\n"
+        f"expected(__idx, {', '.join(exp_col_names)}) AS (\n"
+        f"  VALUES {', '.join(value_tuples)}\n"
+        ")\n"
+        f"SELECT COALESCE(got.__idx, expected.__idx), {', '.join(check_selects)}\n"
+        "FROM got FULL OUTER JOIN expected USING (__idx)\n"
+        "ORDER BY 1;"
+    )
+    out = run(duckdb_cli, sql)
+    lines = out.splitlines() if out else []
+    assert len(lines) == case.rows, f"{case.id} row count {len(lines)} != {case.rows}: {lines!r}"
+    for r_idx, line in enumerate(lines):
+        fields = line.split("|")
+        expected_fields = [str(r_idx)]
+        for c_idx in range(len(case.names)):
+            is_null = case.expected_columns[c_idx][r_idx] is None
+            expected_fields.extend(
+                [
+                    case.expected_duckdb_texts[c_idx][r_idx],
+                    case.duckdb_typeofs[c_idx],
+                    "true" if is_null else "false",
+                    "true",
+                ]
+            )
+        assert fields == expected_fields, f"{case.id} row {r_idx}: {fields!r} != {expected_fields!r}"
+
+
+@contextmanager
+def wire_server(prepare_fn: Callable[[str, qw.QueryId, str], tuple[qw.Prepared, list[qw.Fetched]] | bytes]):
+    """Minimal HTTP Quack v3 mock server using quack_wire codecs."""
+    lock = threading.Lock()
+    streams: dict[tuple[str, int, int], list[qw.Fetched]] = {}
+    conn_counter = [0]
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            payload = b"ok"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            raw_req = self.rfile.read(length)
+            req = qw.decode_message(raw_req)
+            body = req.body
+            if isinstance(body, qw.Connect):
+                if body.token != TOKEN:
+                    reply = qw.encode_message(
+                        qw.Message(
+                            body=qw.RemoteError(
+                                message="Authentication failed",
+                                kind="Invalid Input",
+                                details=[],
+                                invalidates=False,
+                            )
+                        )
+                    )
+                else:
+                    with lock:
+                        conn_counter[0] += 1
+                        cid = f"wire-conn-{conn_counter[0]}"
+                    reply = qw.encode_message(
+                        qw.Message(
+                            connection=cid,
+                            body=qw.Connected(
+                                version="quack-wire-verifier",
+                                platform="Python",
+                                protocol=3,
+                                heartbeat=body.heartbeat or 60,
+                            ),
+                        )
+                    )
+            elif isinstance(body, qw.Prepare):
+                outcome = prepare_fn(body.sql, body.query_uuid, req.connection)
+                if isinstance(outcome, bytes):
+                    reply = outcome
+                else:
+                    prep, batches = outcome
+                    if prep.more:
+                        with lock:
+                            streams[(req.connection, body.query_uuid.upper, body.query_uuid.lower)] = batches
+                    reply = qw.encode_message(qw.Message(connection=req.connection, body=prep))
+            elif isinstance(body, qw.Fetch):
+                with lock:
+                    batches = streams.get((req.connection, body.query_uuid.upper, body.query_uuid.lower))
+                if batches is None:
+                    reply = qw.encode_message(
+                        qw.Message(
+                            body=qw.RemoteError(
+                                message="Result has been closed",
+                                kind="Invalid Input",
+                                details=[],
+                                invalidates=False,
+                            )
+                        )
+                    )
+                elif body.batch_index == 0 or body.batch_index > len(batches):
+                    reply = qw.encode_message(
+                        qw.Message(
+                            body=qw.Fetched(
+                                chunk_count=0,
+                                total_batches=len(batches),
+                                batch_index=None,
+                                types=[],
+                                chunks=[],
+                            )
+                        )
+                    )
+                else:
+                    reply = qw.encode_message(qw.Message(body=batches[body.batch_index - 1]))
+            elif isinstance(body, (qw.Ack, qw.Heartbeat, qw.Disconnect)):
+                reply = qw.encode_message(qw.Message(body=qw.Success()))
+            else:
+                reply = qw.encode_message(
+                    qw.Message(
+                        body=qw.RemoteError(
+                            message=f"Unsupported tag {req.tag}",
+                            kind="Not implemented",
+                            details=[],
+                            invalidates=False,
+                        )
+                    )
+                )
+
+            self.send_response(200)
+            self.send_header("Content-Type", MEDIA)
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as srv:
+        srv.daemon_threads = True
+        worker = threading.Thread(target=srv.serve_forever, daemon=True)
+        worker.start()
+        try:
+            yield srv.server_port
+        finally:
+            srv.shutdown()
+            worker.join(timeout=5)
+
+
+def _wire_server_cases() -> dict[str, tuple[ScalarCase, bool, bool]]:
+    """Map synthetic wire-server keys -> (ScalarCase, use_fetch, use_constant)."""
+    cases: dict[str, tuple[ScalarCase, bool, bool]] = {}
+    for c in SCALAR_CASES:
+        cases[f"wire:{c.id}:inline"] = (c, False, False)
+    # Multi-batch FETCH (more=True) with DECIMAL(38,18), INTERVAL, and SQLNULL
+    for cid in ("decimal_38_18", "interval", "sqlnull_multi"):
+        c = next(x for x in SCALAR_CASES if x.id == cid)
+        cases[f"wire:{cid}:fetch"] = (c, True, False)
+    # Explicit 0-row Chunk(rows=0, ...)
+    for cid in ("decimal_38_18_empty", "interval_empty", "sqlnull_empty"):
+        c = next(x for x in SCALAR_CASES if x.id == cid)
+        cases[f"wire:{cid}:chunk0"] = (c, False, False)
+    # CONSTANT_VECTOR (2048 rows) for DECIMAL(4,2), INTERVAL, SQLNULL
+    cases["wire:const_decimal_4_2"] = (
+        ScalarCase(
+            id="const_decimal_4_2",
+            group="decimal",
+            sql="wire:const_decimal_4_2",
+            names=["d"],
+            wire_types=[qw.DecimalType(4, 2)],
+            duckdb_typeofs=["DECIMAL(4,2)"],
+            expected_columns=[[1234] * 2048],
+            expected_duckdb_exprs=[["CAST('12.34' AS DECIMAL(4,2))"]],
+            expected_duckdb_texts=[["12.34"]],
+            rows=2048,
+        ),
+        False,
+        True,
+    )
+    cases["wire:const_interval"] = (
+        ScalarCase(
+            id="const_interval",
+            group="interval",
+            sql="wire:const_interval",
+            names=["iv"],
+            wire_types=[qw.TYPE_INTERVAL],
+            duckdb_typeofs=["INTERVAL"],
+            expected_columns=[[qw.IntervalValue(0, 1, 0)] * 2048],
+            expected_duckdb_exprs=[["INTERVAL '1 day'"]],
+            expected_duckdb_texts=[["1 day"]],
+            rows=2048,
+        ),
+        False,
+        True,
+    )
+    cases["wire:const_sqlnull"] = (
+        ScalarCase(
+            id="const_sqlnull",
+            group="sqlnull",
+            sql="wire:const_sqlnull",
+            names=["nothing"],
+            wire_types=[qw.TYPE_SQLNULL],
+            duckdb_typeofs=['"NULL"'],
+            expected_columns=[[None] * 2048],
+            expected_duckdb_exprs=[["NULL"]],
+            expected_duckdb_texts=[["NULL"]],
+            rows=2048,
+        ),
+        False,
+        True,
+    )
+    return cases
+
+
+def _build_wire_server_response(
+    key: str,
+    qid: qw.QueryId,
+    cases_map: dict[str, tuple[ScalarCase, bool, bool]],
+) -> tuple[qw.Prepared, list[qw.Fetched]]:
+    case, use_fetch, use_constant = cases_map[key]
+    if case.rows == 0:
+        if key.endswith(":chunk0"):
+            chunks = [qw.Chunk(rows=0, types=case.wire_types, columns=[[] for _ in case.wire_types])]
+        else:
+            chunks = []
+        return qw.Prepared(types=case.wire_types, names=case.names, more=False, chunks=chunks, query_uuid=qid), []
+
+    const_cols = {0} if use_constant else set()
+    chunk = qw.Chunk(
+        rows=case.rows,
+        types=case.wire_types,
+        columns=case.expected_columns,
+        constant_columns=const_cols,
+    )
+    if use_fetch:
+        # Split rows across 2 FETCH batches (requires rows >= 2)
+        split = case.rows // 2
+        c1 = qw.Chunk(rows=split, types=case.wire_types, columns=[col[:split] for col in case.expected_columns])
+        c2 = qw.Chunk(
+            rows=case.rows - split,
+            types=case.wire_types,
+            columns=[col[split:] for col in case.expected_columns],
+        )
+        b1 = qw.Fetched(chunk_count=1, total_batches=None, batch_index=1, types=case.wire_types, chunks=[c1])
+        b2 = qw.Fetched(chunk_count=1, total_batches=None, batch_index=2, types=case.wire_types, chunks=[c2])
+        return qw.Prepared(types=case.wire_types, names=case.names, more=True, chunks=[], query_uuid=qid), [b1, b2]
+
+    return qw.Prepared(types=case.wire_types, names=case.names, more=False, chunks=[chunk], query_uuid=qid), []
+
+
+def _run_moonbit_query(moonbit_cli: str, port: int, sql: str, env: dict[str, str]) -> dict[str, Any]:
+    proc = subprocess.run(
+        [moonbit_cli, "query", f"http://127.0.0.1:{port}", sql],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"native_cli query exited {proc.returncode} for {sql!r}: "
+            f"stderr={proc.stderr.strip()!r} stdout={proc.stdout.strip()!r}"
+        )
+    return parse_moonbit_query_result(proc.stdout)
+
+
+def scenario_moonbit_to_duckdb_scalars(
+    duckdb_cli: str,
+    moonbit_cli: str,
+    out_dir: Path,
+    env: dict[str, str],
+    *,
+    group: str,
+    subdir: str,
+) -> dict[str, Any]:
+    cases = _scalar_cases_for(group)
+    checked: list[str] = []
+    with duckdb_server(duckdb_cli) as (peer_port, _):
+        with recorder(peer_port, out_dir / subdir) as (port, records):
+            for case in cases:
+                parsed = _run_moonbit_query(moonbit_cli, port, case.sql, env)
+                cols = extract_moonbit_columns(
+                    parsed,
+                    expected_names=case.names,
+                    expected_types=case.wire_types,
+                )
+                assert cols == case.expected_columns, f"{case.id} mismatch: {cols!r} != {case.expected_columns!r}"
+                checked.append(case.id)
+        assert all(r.get("http") == 200 and "decode_error" not in r for r in records), records
+        errors = [r for r in records if r["response_tag"] == qw.MSG_ERROR_RESPONSE]
+        assert not errors, f"unexpected error responses: {errors}"
+        return {"cases": checked, "wire_exchanges": len(records)}
+
+
+def scenario_duckdb_to_moonbit_scalars(
+    duckdb_cli: str,
+    moonbit_cli: str,
+    out_dir: Path,
+    env: dict[str, str],
+    *,
+    group: str,
+    subdir: str,
+) -> dict[str, Any]:
+    cases = _scalar_cases_for(group)
+    checked: list[str] = []
+    with moonbit_server(moonbit_cli, env) as (peer_port, _):
+        with recorder(peer_port, out_dir / subdir) as (port, records):
+            for case in cases:
+                _assert_duckdb_quack_query(duckdb_cli, port, case.sql, case)
+                checked.append(case.id)
+        assert all(r.get("http") == 200 and "decode_error" not in r for r in records), records
+        errors = [r for r in records if r["response_tag"] == qw.MSG_ERROR_RESPONSE]
+        assert not errors, f"unexpected error responses: {errors}"
+        return {"cases": checked, "wire_exchanges": len(records)}
+
+
+def scenario_wire_to_scalars(
+    peer_cm: Any,
+    out_dir: Path,
+    subdir: str,
+) -> dict[str, Any]:
+    checked: list[str] = []
+    with peer_cm as (peer_port, _):
+        with recorder(peer_port, out_dir / subdir) as (port, records):
+            client = qw.QuackWireClient("127.0.0.1", port, timeout=15.0)
+            conn = client.connect(TOKEN)
+            assert isinstance(conn.response.body, qw.Connected), conn.response.body
+            for case in SCALAR_CASES:
+                inline_cols = _flatten_prepared_and_fetched(client, case, inline_rows=None)
+                assert inline_cols == case.expected_columns, (
+                    f"{case.id} (inline) {inline_cols!r} != {case.expected_columns!r}"
+                )
+                fetch_cols = _flatten_prepared_and_fetched(client, case, inline_rows=0)
+                assert fetch_cols == case.expected_columns, (
+                    f"{case.id} (inline_rows=0) {fetch_cols!r} != {case.expected_columns!r}"
+                )
+                checked.append(case.id)
+
+            # Constant-vector probes (2048 rows) for DECIMAL(4,2), INTERVAL, SQLNULL
+            for probe_id, probe_sql, exp_type, exp_val in (
+                ("const_decimal_4_2", "SELECT CAST('12.34' AS DECIMAL(4,2)) AS d FROM range(2048)", qw.DecimalType(4, 2), 1234),
+                ("const_interval", "SELECT INTERVAL '1 day' AS iv FROM range(2048)", qw.TYPE_INTERVAL, qw.IntervalValue(0, 1, 0)),
+                ("const_sqlnull", "SELECT NULL AS nothing FROM range(2048)", qw.TYPE_SQLNULL, None),
+            ):
+                p = client.prepare(probe_sql)
+                assert isinstance(p.response.body, qw.Prepared), f"{probe_id} failed: {p.response.body!r}"
+                assert p.response.body.types == [exp_type], p.response.body.types
+                vals = [v for ch in p.response.body.chunks for v in ch.columns[0]]
+                assert vals == [exp_val] * 2048, f"{probe_id} length={len(vals)}"
+                checked.append(probe_id)
+
+            assert isinstance(client.disconnect().response.body, qw.Success)
+        _check_wire_trace(records)
+        return {"cases": checked, "wire_exchanges": len(records)}
+
+
+def scenario_from_wire_duckdb(duckdb_cli: str, out_dir: Path) -> dict[str, Any]:
+    cases_map = _wire_server_cases()
+    checked: list[str] = []
+
+    def prepare_fn(sql: str, qid: qw.QueryId, _conn: str) -> tuple[qw.Prepared, list[qw.Fetched]]:
+        return _build_wire_server_response(sql, qid, cases_map)
+
+    with wire_server(prepare_fn) as peer_port:
+        with recorder(peer_port, out_dir / "duckdb-from-wire-scalars") as (port, records):
+            for key, (case, _use_fetch, use_const) in cases_map.items():
+                if use_const:
+                    esc_q = key.replace("'", "''")
+                    desc = run(
+                        duckdb_cli,
+                        f"LOAD quack; DESCRIBE SELECT * FROM quack_query('quack:127.0.0.1:{port}', '{esc_q}', token = '{TOKEN}');",
+                    )
+                    got_schema = [(l.split("|")[0], l.split("|")[1]) for l in desc.splitlines() if l]
+                    assert got_schema == list(zip(case.names, case.duckdb_typeofs)), got_schema
+                    col_q = f'"{case.names[0]}"'
+                    exp_expr = case.expected_duckdb_exprs[0][0]
+                    check = run(
+                        duckdb_cli,
+                        f"LOAD quack; SELECT count(*), count(*) FILTER (WHERE typeof({col_q}) = '{case.duckdb_typeofs[0].replace(chr(39), chr(39)*2)}' AND {col_q} IS NOT DISTINCT FROM {exp_expr}) FROM quack_query('quack:127.0.0.1:{port}', '{esc_q}', token = '{TOKEN}');",
+                    )
+                    assert check == f"{case.rows}|{case.rows}", f"{key}: {check!r}"
+                else:
+                    _assert_duckdb_quack_query(duckdb_cli, port, key, case)
+                checked.append(key)
+        _check_wire_trace(records)
+        return {"cases": checked, "wire_exchanges": len(records)}
+
+
+def scenario_from_wire_moonbit(moonbit_cli: str, out_dir: Path, env: dict[str, str]) -> dict[str, Any]:
+    cases_map = _wire_server_cases()
+    checked: list[str] = []
+
+    def prepare_fn(sql: str, qid: qw.QueryId, _conn: str) -> tuple[qw.Prepared, list[qw.Fetched]]:
+        return _build_wire_server_response(sql, qid, cases_map)
+
+    with wire_server(prepare_fn) as peer_port:
+        with recorder(peer_port, out_dir / "moonbit-from-wire-scalars") as (port, records):
+            for key, (case, _use_fetch, _use_const) in cases_map.items():
+                parsed = _run_moonbit_query(moonbit_cli, port, key, env)
+                cols = extract_moonbit_columns(
+                    parsed,
+                    expected_names=case.names,
+                    expected_types=case.wire_types,
+                )
+                assert cols == case.expected_columns, f"{key} mismatch: {len(cols[0])} rows"
+                checked.append(key)
+        _check_wire_trace(records)
+        return {"cases": checked, "wire_exchanges": len(records)}
+
+
+def _refusal_type_payloads(qid: qw.QueryId, conn_id: str) -> list[tuple[str, bytes, tuple[str, ...]]]:
+    # Real DuckDB v2.0.1 LIST / STRUCT / ENUM LogicalTypeInfo payloads
+    list_body = qw.BinaryWriter()
+    list_body.field(200)
+    list_body.logical_type(qw.TYPE_INTEGER)
+    raw_list = qw.encode_raw_logical_type(101, info_type=qw.TYPE_INFO_LIST, info_body=bytes(list_body.buf))
+
+    struct_body = qw.BinaryWriter()
+    struct_body.index_field(200, 1)
+    struct_body.field(0)
+    struct_body.text("a")
+    struct_body.field(1)
+    struct_body.logical_type(qw.TYPE_INTEGER)
+    struct_body.end_object()
+    raw_struct = qw.encode_raw_logical_type(100, info_type=qw.TYPE_INFO_STRUCT, info_body=bytes(struct_body.buf))
+
+    enum_body = qw.BinaryWriter()
+    enum_body.index_field(200, 2)
+    enum_body.index_field(201, 2)
+    enum_body.text("a")
+    enum_body.text("b")
+    raw_enum = qw.encode_raw_logical_type(104, info_type=qw.TYPE_INFO_ENUM, info_body=bytes(enum_body.buf))
+
+    def raw_dec(w: int, s: int, info_type: int = qw.TYPE_INFO_DECIMAL) -> bytes:
+        bw = qw.BinaryWriter()
+        if info_type == qw.TYPE_INFO_DECIMAL:
+            bw.index_field(200, w)
+            if s != 0:
+                bw.index_field(201, s)
+        return qw.encode_raw_logical_type(qw.TYPE_DECIMAL, info_type=info_type, info_body=bytes(bw.buf))
+
+    iw = qw.BinaryWriter()
+    iw.index_field(200, 4)
+    iw.index_field(201, 2)
+    raw_int_with_dec_info = qw.encode_raw_logical_type(
+        qw.TYPE_INTEGER, info_type=qw.TYPE_INFO_DECIMAL, info_body=bytes(iw.buf)
+    )
+
+    specs = [
+        ("list_type_info_4", raw_list, ("LIST_TYPE_INFO", "101", "Unsupported")),
+        ("struct_type_info_5", raw_struct, ("STRUCT_TYPE_INFO", "100", "Unsupported")),
+        ("enum_type_info_6", raw_enum, ("ENUM_TYPE_INFO", "104", "Unsupported")),
+        ("decimal_width_0", raw_dec(0, 0), ("DECIMAL(0, 0)", "invalid DECIMAL", "Malformed", "Unsupported")),
+        ("decimal_width_39", raw_dec(39, 0), ("DECIMAL(39, 0)", "invalid DECIMAL", "Malformed", "Unsupported")),
+        ("decimal_scale_gt_width", raw_dec(4, 5), ("DECIMAL(4, 5)", "invalid DECIMAL", "Malformed", "Unsupported")),
+        (
+            "decimal_wrong_info_3",
+            raw_dec(4, 2, info_type=qw.TYPE_INFO_STRING),
+            ("STRING_TYPE_INFO", "Malformed", "Unsupported"),
+        ),
+        ("integer_with_decimal_info", raw_int_with_dec_info, ("DECIMAL_TYPE_INFO", "13", "Malformed", "Unsupported")),
+    ]
+    return [
+        (name, qw.encode_prepared_with_raw_types([raw_t], ["col"], qid, connection=conn_id), hints)
+        for name, raw_t, hints in specs
+    ]
+
+
+def scenario_refusal_wire_codec() -> dict[str, Any]:
+    refused: dict[str, str] = {}
+    for name, payload, hints in _refusal_type_payloads(qw.QueryId(0, 1), "refusal-conn"):
+        try:
+            qw.decode_message(payload)
+        except qw.WireError as exc:
+            msg = str(exc)
+            assert any(h in msg for h in hints), f"{name} error {msg!r} missing expected hint {hints}"
+            refused[name] = msg
+        else:
+            raise AssertionError(f"quack_wire.decode_message unexpectedly accepted {name}")
+
+    # Also verify SQLNULL rejecting missing mask or valid (1) bit
+    for case_name, has_mask, mask_bytes in (
+        ("sqlnull_missing_mask", False, b""),
+        ("sqlnull_valid_bit", True, b"\xff\xff\xff\xff\xff\xff\xff\xff"),
+    ):
+        w_bad = qw.BinaryWriter()
+        w_bad.index_field(1, qw.MSG_PREPARE_RESPONSE)
+        w_bad.index_field(3, qw.UNSET_INDEX)
+        w_bad.end_object()
+        w_bad.index_field(1, 1)
+        w_bad.logical_type(qw.TYPE_SQLNULL)
+        w_bad.index_field(2, 1)
+        w_bad.text("n")
+        w_bad.index_field(4, 1)
+        w_bad.bool(True)
+        w_bad.field(300)
+        w_bad.index_field(100, 1)
+        w_bad.index_field(101, 1)
+        w_bad.logical_type(qw.TYPE_SQLNULL)
+        w_bad.index_field(102, 1)
+        w_bad.field(100)
+        w_bad.bool(has_mask)
+        if has_mask:
+            w_bad.field(101)
+            w_bad.blob(mask_bytes)
+        w_bad.index_field(102, 4)
+        w_bad.fixed_s(-(1 << 31), 4)
+        w_bad.end_object()
+        w_bad.end_object()
+        w_bad.end_object()
+        w_bad.query_id(5, qw.QueryId(0, 2))
+        w_bad.end_object()
+        try:
+            qw.decode_message(bytes(w_bad.buf))
+        except qw.WireError as exc:
+            refused[case_name] = str(exc)
+        else:
+            raise AssertionError(f"quack_wire.decode_message unexpectedly accepted {case_name}")
+
+    return {"refused_cases": refused}
+
+
+def scenario_refusal_moonbit(moonbit_cli: str, env: dict[str, str]) -> dict[str, Any]:
+    refused: dict[str, str] = {}
+    cases = {name: (payload, hints) for name, payload, hints in _refusal_type_payloads(qw.QueryId(0, 1), "wire-conn-1")}
+
+    def prepare_fn(sql: str, qid: qw.QueryId, conn_id: str) -> bytes:
+        for name, payload, _hints in _refusal_type_payloads(qid, conn_id):
+            if name == sql:
+                return payload
+        raise KeyError(sql)
+
+    with wire_server(prepare_fn) as port:
+        for name, (_payload, _hints) in cases.items():
+            proc = subprocess.run(
+                [moonbit_cli, "query", f"http://127.0.0.1:{port}", name],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                env=env,
+                check=False,
+            )
+            combined = (proc.stderr + "\n" + proc.stdout).strip()
+            assert proc.returncode != 0, f"MoonBit client unexpectedly accepted {name}: {combined!r}"
+            assert any(tag in combined for tag in ("WireError.Unsupported", "WireError.Malformed")), (
+                f"MoonBit client error for {name} was not an explicit WireError refusal: {combined!r}"
+            )
+            refused[f"client:{name}"] = combined
+
+    with moonbit_server(moonbit_cli, env) as (mport, _):
+        client = qw.QuackWireClient("127.0.0.1", mport, timeout=15.0)
+        client.connect(TOKEN)
+        for sql, expected_type in (
+            ("SELECT [1]::INTEGER[] AS xs", "List"),
+            ("SELECT {'a': 1} AS st", "Struct"),
+        ):
+            ex = client.prepare(sql)
+            assert isinstance(ex.response.body, qw.RemoteError), (
+                f"MoonBit server unexpectedly accepted {sql}: {ex.response.body!r}"
+            )
+            err = ex.response.body
+            assert "not implemented" in err.kind.lower() and expected_type in err.message, (
+                f"unexpected server error for {sql}: {err!r}"
+            )
+            refused[f"server:{expected_type.lower()}"] = f"{err.kind}: {err.message}"
+        client.disconnect()
+
+    return {"refused_cases": refused}
+
+
+# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
@@ -1112,6 +2160,36 @@ def main() -> int:
             trace_dir="moonbit-to-duckdb-cancel",
             fn=lambda _: scenario_moonbit_to_duckdb_cancel(args.duckdb, args.moonbit, args.out, env),
         )
+        run_scenario(
+            results,
+            scenario_id="moonbit-to-duckdb-decimals",
+            client_kind="real_client",
+            direction="MoonBit native → DuckDB v2.0.1",
+            trace_dir="moonbit-to-duckdb-decimals",
+            fn=lambda _: scenario_moonbit_to_duckdb_scalars(
+                args.duckdb, args.moonbit, args.out, env, group="decimal", subdir="moonbit-to-duckdb-decimals"
+            ),
+        )
+        run_scenario(
+            results,
+            scenario_id="moonbit-to-duckdb-interval",
+            client_kind="real_client",
+            direction="MoonBit native → DuckDB v2.0.1",
+            trace_dir="moonbit-to-duckdb-interval",
+            fn=lambda _: scenario_moonbit_to_duckdb_scalars(
+                args.duckdb, args.moonbit, args.out, env, group="interval", subdir="moonbit-to-duckdb-interval"
+            ),
+        )
+        run_scenario(
+            results,
+            scenario_id="moonbit-to-duckdb-sqlnull",
+            client_kind="real_client",
+            direction="MoonBit native → DuckDB v2.0.1",
+            trace_dir="moonbit-to-duckdb-sqlnull",
+            fn=lambda _: scenario_moonbit_to_duckdb_scalars(
+                args.duckdb, args.moonbit, args.out, env, group="sqlnull", subdir="moonbit-to-duckdb-sqlnull"
+            ),
+        )
         if args.browser:
             run_scenario(
                 results,
@@ -1163,8 +2241,38 @@ def main() -> int:
                 read_ahead=4,
             ),
         )
+        run_scenario(
+            results,
+            scenario_id="duckdb-to-moonbit-decimals",
+            client_kind="real_client",
+            direction="DuckDB v2.0.1 → MoonBit native",
+            trace_dir="duckdb-to-moonbit-decimals",
+            fn=lambda _: scenario_duckdb_to_moonbit_scalars(
+                args.duckdb, args.moonbit, args.out, env, group="decimal", subdir="duckdb-to-moonbit-decimals"
+            ),
+        )
+        run_scenario(
+            results,
+            scenario_id="duckdb-to-moonbit-interval",
+            client_kind="real_client",
+            direction="DuckDB v2.0.1 → MoonBit native",
+            trace_dir="duckdb-to-moonbit-interval",
+            fn=lambda _: scenario_duckdb_to_moonbit_scalars(
+                args.duckdb, args.moonbit, args.out, env, group="interval", subdir="duckdb-to-moonbit-interval"
+            ),
+        )
+        run_scenario(
+            results,
+            scenario_id="duckdb-to-moonbit-sqlnull",
+            client_kind="real_client",
+            direction="DuckDB v2.0.1 → MoonBit native",
+            trace_dir="duckdb-to-moonbit-sqlnull",
+            fn=lambda _: scenario_duckdb_to_moonbit_scalars(
+                args.duckdb, args.moonbit, args.out, env, group="sqlnull", subdir="duckdb-to-moonbit-sqlnull"
+            ),
+        )
 
-    # 3a. Wire Verifier -> DuckDB v2.0.1
+    # 3a. Wire Verifier -> DuckDB v2.0.1 (and DuckDB <- Wire Verifier server)
     run_scenario(
         results,
         scenario_id="wire-to-duckdb-w1",
@@ -1189,9 +2297,25 @@ def main() -> int:
         trace_dir="wire-to-duckdb-w3",
         fn=lambda _: scenario_wire_to_duckdb_w3(args.duckdb, args.out),
     )
+    run_scenario(
+        results,
+        scenario_id="wire-to-duckdb-scalars",
+        client_kind="wire_verifier",
+        direction="Wire verifier → DuckDB v2.0.1",
+        trace_dir="wire-to-duckdb-scalars",
+        fn=lambda _: scenario_wire_to_scalars(duckdb_server(args.duckdb), args.out, "wire-to-duckdb-scalars"),
+    )
+    run_scenario(
+        results,
+        scenario_id="duckdb-from-wire-scalars",
+        client_kind="wire_verifier",
+        direction="DuckDB v2.0.1 ← Wire verifier",
+        trace_dir="duckdb-from-wire-scalars",
+        fn=lambda _: scenario_from_wire_duckdb(args.duckdb, args.out),
+    )
 
     if not args.duckdb_only:
-        # 3b. Wire Verifier -> MoonBit native server
+        # 3b. Wire Verifier -> MoonBit native server (and MoonBit <- Wire Verifier server)
         run_scenario(
             results,
             scenario_id="wire-to-moonbit-w1",
@@ -1218,12 +2342,63 @@ def main() -> int:
             )
         )
         print("[NOT RUN] wire-to-moonbit-w3 (wire_verifier): pending duckdb.mbt engine cancellation PR", flush=True)
+        run_scenario(
+            results,
+            scenario_id="wire-to-moonbit-scalars",
+            client_kind="wire_verifier",
+            direction="Wire verifier → MoonBit native",
+            trace_dir="wire-to-moonbit-scalars",
+            fn=lambda _: scenario_wire_to_scalars(
+                moonbit_server(args.moonbit, env), args.out, "wire-to-moonbit-scalars"
+            ),
+        )
+        run_scenario(
+            results,
+            scenario_id="moonbit-from-wire-scalars",
+            client_kind="wire_verifier",
+            direction="MoonBit native ← Wire verifier",
+            trace_dir="moonbit-from-wire-scalars",
+            fn=lambda _: scenario_from_wire_moonbit(args.moonbit, args.out, env),
+        )
+
+    # 4. Explicit Named Refusal Checks (excluded from upstream PASS counts!)
+    run_scenario(
+        results,
+        scenario_id="refusal-wire-codec-typeinfo",
+        client_kind="wire_verifier",
+        direction="Wire verifier codec (negative refusal)",
+        trace_dir=None,
+        fn=lambda _: scenario_refusal_wire_codec(),
+        success_status="explicitly_refused",
+    )
+    if not args.duckdb_only:
+        run_scenario(
+            results,
+            scenario_id="refusal-moonbit-unsupported-typeinfo",
+            client_kind="wire_verifier",
+            direction="MoonBit native (negative refusal)",
+            trace_dir=None,
+            fn=lambda _: scenario_refusal_moonbit(args.moonbit, env),
+            success_status="explicitly_refused",
+        )
 
     counts = {
         "total": len(results),
         "pass": sum(1 for r in results if r.status == "pass"),
         "fail": sum(1 for r in results if r.status == "fail"),
         "not_run": sum(1 for r in results if r.status == "not_run"),
+        "explicitly_refused": sum(1 for r in results if r.status == "explicitly_refused"),
+    }
+    by_client_kind = {
+        kind: {
+            "pass": sum(1 for r in results if r.client_kind == kind and r.status == "pass"),
+            "fail": sum(1 for r in results if r.client_kind == kind and r.status == "fail"),
+            "not_run": sum(1 for r in results if r.client_kind == kind and r.status == "not_run"),
+            "explicitly_refused": sum(
+                1 for r in results if r.client_kind == kind and r.status == "explicitly_refused"
+            ),
+        }
+        for kind in ("real_client", "wire_verifier")
     }
     summary = {
         "oracle": {
@@ -1233,10 +2408,15 @@ def main() -> int:
             "protocol_version": 3,
         },
         "counts": counts,
+        "by_client_kind": by_client_kind,
         "scenarios": [r.to_dict() for r in results],
     }
     (args.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    print(f"Summary: {counts['pass']} pass, {counts['fail']} fail, {counts['not_run']} not_run", flush=True)
+    print(
+        f"Summary: {counts['pass']} pass, {counts['fail']} fail, "
+        f"{counts['not_run']} not_run, {counts['explicitly_refused']} explicitly_refused",
+        flush=True,
+    )
     return 1 if counts["fail"] > 0 else 0
 
 

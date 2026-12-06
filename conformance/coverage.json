@@ -59,7 +59,31 @@
         "DuckDB v2.0.1 → MoonBit native",
         "Chromium JS and Wasm-GC → DuckDB v2.0.1"
       ],
-      "limitations": "The upstream round trips exercise INTEGER and typed INTEGER NULL. Other scalar layouts have MoonBit-only coverage. Dictionary/sequence, standalone SQLNULL, DECIMAL, INTERVAL and nested types are refused."
+      "limitations": "Upstream round trips cover INTEGER, typed INTEGER NULL, standalone SQLNULL, DECIMAL (16/32/64/128-bit width/scale), and INTERVAL. Other primitive scalar layouts have MoonBit-only coverage. LIST/STRUCT/MAP and dictionary/sequence vectors remain explicitly refused."
+    },
+    {
+      "category": "wire",
+      "id": "DECIMAL (16/32/64/128-bit), INTERVAL, and standalone SQLNULL",
+      "status": "verified",
+      "reference": "DuckDB src/common/types.cpp, src/storage/serialization/serialize_types.cpp, Vector::Serialize",
+      "implementation": "src/codec/chunk.mbt, src/backend/engine.mbt, src/browser/browser.mbt",
+      "targets": [
+        "js",
+        "wasm-gc",
+        "native"
+      ],
+      "fixtures": [
+        "wire_wbtest",
+        "memory_test",
+        "scripts/oracle.py: real_client (moonbit-to-duckdb-decimals, moonbit-to-duckdb-interval, moonbit-to-duckdb-sqlnull, duckdb-to-moonbit-decimals, duckdb-to-moonbit-interval, duckdb-to-moonbit-sqlnull)",
+        "scripts/oracle.py: wire_verifier (wire-to-duckdb-scalars, duckdb-from-wire-scalars, wire-to-moonbit-scalars, moonbit-from-wire-scalars)"
+      ],
+      "directions": [
+        "MoonBit native → DuckDB v2.0.1",
+        "DuckDB v2.0.1 → MoonBit native",
+        "Wire verifier ↔ DuckDB v2.0.1 and MoonBit native"
+      ],
+      "limitations": "Nested LIST/STRUCT/MAP and dictionary/sequence vectors remain explicitly refused; browser HTTP oracle covers SELECT 42 and typed NULL."
     },
     {
       "category": "wire",
@@ -72,9 +96,12 @@
         "wasm-gc",
         "native"
       ],
-      "fixtures": [],
+      "fixtures": [
+        "wire_wbtest",
+        "scripts/oracle.py: explicitly_refused (refusal-wire-codec-typeinfo, refusal-moonbit-unsupported-typeinfo)"
+      ],
       "directions": [],
-      "limitations": "Unknown message, type metadata and vector kinds fail explicitly."
+      "limitations": "Unknown message, type metadata, invalid DECIMAL bounds, invalid SQLNULL non-nulls, and nested/dictionary/sequence vector kinds fail explicitly and are excluded from PASS counts."
     },
     {
       "category": "client",
@@ -246,7 +273,7 @@
         "MoonBit native → DuckDB v2.0.1",
         "DuckDB v2.0.1 → MoonBit native"
       ],
-      "limitations": "Upstream differential evidence covers SELECT 42 and the browser INTEGER NULL case. DDL and INSERT were tested in browser-local mode."
+      "limitations": "Upstream differential evidence covers SELECT 42, multi-batch INTEGER FETCH/CANCEL, DECIMAL (16/32/64/128-bit), INTERVAL, standalone SQLNULL, and the browser INTEGER NULL case. DDL and INSERT were tested in browser-local and MoonBit memory transport suites."
     },
     {
       "category": "sql",
@@ -285,13 +312,13 @@
         "native-macos"
       ],
       "fixtures": [
-        "scripts/oracle.py (without --browser: 11 pass, 0 fail, 1 not_run; with --browser: 12 pass, 0 fail, 1 not_run; CI runs on ubuntu-24.04 and local checks ran on macOS arm64)"
+        "scripts/oracle.py --browser (local macOS arm64): 22 pass (13 real_client, 9 wire_verifier), 0 fail, 1 not_run (wire-to-moonbit-w3), 2 explicitly_refused (wire_verifier: refusal-wire-codec-typeinfo, refusal-moonbit-unsupported-typeinfo)"
       ],
       "directions": [
         "MoonBit native → DuckDB v2.0.1",
         "DuckDB v2.0.1 → MoonBit native"
       ],
-      "limitations": "Verified connection, SELECT 42, multi-batch INTEGER FETCH (20,000 rows MoonBit→DuckDB; 10,000 rows DuckDB→MoonBit seq & parallel), and held-result CANCEL against pinned DuckDB v2.0.1. MoonBit server in-flight SQL interruption remains NOT RUN pending duckdb.mbt engine cancellation."
+      "limitations": "Verified connection, SELECT 42, multi-batch INTEGER FETCH (20,000 rows MoonBit→DuckDB; 10,000 rows DuckDB→MoonBit seq & parallel), held-result CANCEL, DECIMAL(16/32/64/128), INTERVAL, and standalone SQLNULL against pinned DuckDB v2.0.1. MoonBit server in-flight SQL interruption remains NOT RUN pending duckdb.mbt engine cancellation; negative refusal scenarios are tracked under explicitly_refused separately from PASS."
     },
     {
       "category": "end-to-end",

@@ -1,6 +1,7 @@
 ///|
 #derive(Eq, Debug)
 pub(all) enum Type {
+  SqlNull
   Boolean
   TinyInt
   SmallInt
@@ -12,11 +13,13 @@ pub(all) enum Type {
   UBigInt
   Float
   Double
+  Decimal(Int32, Int32)
   Varchar
   Blob
   Date
   Time
   Timestamp
+  Interval
 }
 
 ///|
@@ -28,8 +31,10 @@ pub(all) enum Value {
   Unsigned(UInt64)
   Float(Float)
   Double(Double)
+  Decimal(Int64, UInt64)
   Text(String)
   Binary(Bytes)
+  Interval(Int32, Int32, Int64)
 }
 
 ///|
@@ -49,8 +54,63 @@ pub(all) struct QueryResult {
 }
 
 ///|
+let decimal_powers : Array[@bigint.BigInt] = {
+  let powers = Array::make(39, @bigint.BigInt::from_int(1))
+  let ten = @bigint.BigInt::from_int(10)
+  for i in 1..<39 {
+    powers[i] = powers[i - 1] * ten
+  }
+  powers
+}
+
+///|
+fn validate_decimal(width : Int32, scale : Int32) -> Unit raise WireError {
+  if width < 1 || width > 38 || scale < 0 || scale > width {
+    raise Malformed("invalid DECIMAL(\{width}, \{scale})")
+  }
+}
+
+///|
+fn decimal_to_bigint(upper : Int64, lower : UInt64) -> @bigint.BigInt {
+  (@bigint.BigInt::from_int64(upper) << 64) + @bigint.BigInt::from_uint64(lower)
+}
+
+///|
+fn check_decimal_range(
+  width : Int32,
+  upper : Int64,
+  lower : UInt64,
+) -> Unit raise WireError {
+  if decimal_to_bigint(upper, lower).abs() >= decimal_powers[width] {
+    raise Malformed("decimal value exceeds DECIMAL(\{width}) range")
+  }
+}
+
+///|
+fn logical_type_info_name(info_type : UInt64) -> String {
+  match info_type {
+    0UL => "INVALID_TYPE_INFO"
+    1UL => "GENERIC_TYPE_INFO"
+    2UL => "DECIMAL_TYPE_INFO"
+    3UL => "STRING_TYPE_INFO"
+    4UL => "LIST_TYPE_INFO"
+    5UL => "STRUCT_TYPE_INFO"
+    6UL => "ENUM_TYPE_INFO"
+    7UL => "UNBOUND_TYPE_INFO"
+    8UL => "LEGACY_AGGREGATE_STATE_TYPE_INFO"
+    9UL => "ARRAY_TYPE_INFO"
+    10UL => "ANY_TYPE_INFO"
+    11UL => "INTEGER_LITERAL_TYPE_INFO"
+    12UL => "TEMPLATE_TYPE_INFO"
+    13UL => "GEO_TYPE_INFO"
+    _ => "unknown LogicalTypeInfoType \{info_type}"
+  }
+}
+
+///|
 fn Type::wire(self : Type) -> UInt64 {
   match self {
+    SqlNull => 1UL
     Boolean => 10UL
     TinyInt => 11UL
     SmallInt => 12UL
@@ -59,10 +119,12 @@ fn Type::wire(self : Type) -> UInt64 {
     Date => 15UL
     Time => 16UL
     Timestamp => 19UL
+    Decimal(_, _) => 21UL
     Float => 22UL
     Double => 23UL
     Varchar => 25UL
     Blob => 26UL
+    Interval => 27UL
     UTinyInt => 28UL
     USmallInt => 29UL
     UInteger => 30UL
@@ -75,8 +137,19 @@ fn Type::width(self : Type) -> Int32 {
   match self {
     Boolean | TinyInt | UTinyInt => 1
     SmallInt | USmallInt => 2
-    Integer | UInteger | Date | Float => 4
+    SqlNull | Integer | UInteger | Date | Float => 4
     BigInt | UBigInt | Time | Timestamp | Double => 8
+    Decimal(width, _) =>
+      if width <= 4 {
+        2
+      } else if width <= 9 {
+        4
+      } else if width <= 18 {
+        8
+      } else {
+        16
+      }
+    Interval => 16
     Varchar | Blob => 0
   }
 }
@@ -85,11 +158,39 @@ fn Type::width(self : Type) -> Int32 {
 fn Reader::logical_type(self : Reader) -> Type raise WireError {
   self.field(100)
   let id = self.uleb()
-  if self.peek_field() == 101 {
-    raise Unsupported("logical type metadata for type \{id}")
+  let decimal_info : (Int32, Int32)? = if self.optional(101) && self.bool() {
+    self.field(100)
+    let info_type = self.uleb()
+    if info_type != 2UL {
+      let name = logical_type_info_name(info_type)
+      if id == 21UL && info_type <= 13UL {
+        raise Malformed("DECIMAL requires DECIMAL_TYPE_INFO, found \{name}")
+      }
+      raise Unsupported("logical type metadata \{name}")
+    }
+    if id != 21UL {
+      raise Malformed("DECIMAL_TYPE_INFO for non-DECIMAL type \{id}")
+    }
+    let type_alias = self.optional_text(101)
+    if type_alias != "" {
+      raise Unsupported("logical type alias \{type_alias}")
+    }
+    if self.optional(103) && self.bool() {
+      raise Unsupported("extension_info in LogicalTypeInfo")
+    }
+    let raw_width = self.optional_index(200, 0UL)
+    let raw_scale = self.optional_index(201, 0UL)
+    self.field(end_object)
+    if raw_width < 1UL || raw_width > 38UL || raw_scale > raw_width {
+      raise Malformed("invalid DECIMAL(\{raw_width}, \{raw_scale})")
+    }
+    Some((raw_width.to_int(), raw_scale.to_int()))
+  } else {
+    None
   }
   self.field(end_object)
   match id {
+    1UL => SqlNull
     10UL => Boolean
     11UL => TinyInt
     12UL => SmallInt
@@ -98,10 +199,16 @@ fn Reader::logical_type(self : Reader) -> Type raise WireError {
     15UL => Date
     16UL => Time
     19UL => Timestamp
+    21UL =>
+      match decimal_info {
+        Some((width, scale)) => Decimal(width, scale)
+        None => raise Malformed("DECIMAL type missing DecimalTypeInfo")
+      }
     22UL => Float
     23UL => Double
     25UL => Varchar
     26UL => Blob
+    27UL => Interval
     28UL => UTinyInt
     29UL => USmallInt
     30UL => UInteger
@@ -111,8 +218,19 @@ fn Reader::logical_type(self : Reader) -> Type raise WireError {
 }
 
 ///|
-fn Writer::logical_type(self : Writer, typ : Type) -> Unit {
+fn Writer::logical_type(self : Writer, typ : Type) -> Unit raise WireError {
   self.index_field(100, typ.wire())
+  if typ is Decimal(width, scale) {
+    validate_decimal(width, scale)
+    self.field(101)
+    self.fixed(1UL, 1)
+    self.index_field(100, 2UL)
+    self.index_field(200, width.to_uint64())
+    if scale > 0 {
+      self.index_field(201, scale.to_uint64())
+    }
+    self.field(end_object)
+  }
   self.field(end_object)
 }
 
@@ -134,8 +252,10 @@ fn scalar_from_bits(typ : Type, bits : UInt64) -> Value raise WireError {
     Float => Float(Float::reinterpret_from_uint(bits.to_uint()))
     Double => Double(bits.reinterpret_as_double())
     UTinyInt | USmallInt | UInteger | UBigInt => Unsigned(bits)
-    Varchar | Blob => raise Malformed("unexpected fixed-width value")
-    _ => Signed(signed(bits, typ.width()))
+    TinyInt | SmallInt | Integer | BigInt | Date | Time | Timestamp =>
+      Signed(signed(bits, typ.width()))
+    SqlNull | Decimal(_, _) | Interval | Varchar | Blob =>
+      raise Malformed("unexpected fixed-width value")
   }
 }
 
@@ -174,11 +294,108 @@ fn scalar_bits(typ : Type, value : Value) -> UInt64 raise WireError {
 }
 
 ///|
+fn Reader::fixed_scalar(
+  self : Reader,
+  typ : Type,
+  width : Int32,
+  is_valid : Bool,
+) -> Value raise WireError {
+  match typ {
+    SqlNull => {
+      ignore(self.take(4))
+      if is_valid {
+        raise Malformed("SQLNULL vector contains non-null element")
+      }
+      Null
+    }
+    Decimal(dec_width, _) =>
+      if !is_valid {
+        ignore(self.take(width))
+        Null
+      } else {
+        let (upper, lower) = if width <= 8 {
+          let val = signed(self.fixed(width), width)
+          (if val < 0L { -1L } else { 0L }, val.reinterpret_as_uint64())
+        } else {
+          let lower = self.fixed(8)
+          let upper = self.fixed(8).reinterpret_as_int64()
+          (upper, lower)
+        }
+        check_decimal_range(dec_width, upper, lower)
+        Decimal(upper, lower)
+      }
+    Interval =>
+      if !is_valid {
+        ignore(self.take(16))
+        Null
+      } else {
+        let months = signed(self.fixed(4), 4).to_int()
+        let days = signed(self.fixed(4), 4).to_int()
+        let micros = self.fixed(8).reinterpret_as_int64()
+        Interval(months, days, micros)
+      }
+    _ => {
+      let bits = self.fixed(width)
+      if is_valid {
+        scalar_from_bits(typ, bits)
+      } else {
+        Null
+      }
+    }
+  }
+}
+
+///|
+fn Writer::fixed_zero(self : Writer, width : Int32) -> Unit {
+  if width <= 8 {
+    self.fixed(0UL, width)
+  } else {
+    self.fixed(0UL, 8)
+    self.fixed(0UL, width - 8)
+  }
+}
+
+///|
+fn Writer::fixed_scalar(
+  self : Writer,
+  typ : Type,
+  width : Int32,
+  value : Value,
+) -> Unit raise WireError {
+  match (typ, value) {
+    (SqlNull, Null) => self.fixed(0UL, 4)
+    (SqlNull, _) => raise Malformed("value does not match SQLNULL column type")
+    (Decimal(_, _), Null) => self.fixed_zero(width)
+    (Decimal(dec_width, _), Decimal(upper, lower)) => {
+      check_decimal_range(dec_width, upper, lower)
+      if width <= 8 {
+        self.fixed(lower, width)
+      } else {
+        self.fixed(lower, 8)
+        self.fixed(upper.reinterpret_as_uint64(), 8)
+      }
+    }
+    (Decimal(_, _), _) => raise Malformed("value does not match column type")
+    (Interval, Null) => self.fixed_zero(16)
+    (Interval, Interval(months, days, micros)) => {
+      self.fixed(months.to_int64().reinterpret_as_uint64(), 4)
+      self.fixed(days.to_int64().reinterpret_as_uint64(), 4)
+      self.fixed(micros.reinterpret_as_uint64(), 8)
+    }
+    (Interval, _) => raise Malformed("value does not match column type")
+    _ => self.fixed(scalar_bits(typ, value), width)
+  }
+}
+
+///|
 fn Reader::vector(
   self : Reader,
   typ : Type,
   rows : Int32,
 ) -> Array[Value] raise WireError {
+  if typ is Decimal(dec_width, scale) {
+    validate_decimal(dec_width, scale)
+  }
   let encoding = self.optional_index(90, 0UL)
   // A constant vector reuses the flat payload in the same object.
   let count = match encoding {
@@ -211,8 +428,7 @@ fn Reader::vector(
       raise Malformed("incorrect fixed-width data size")
     }
     for i in 0..<count {
-      let bits = self.fixed(width)
-      values.push(if valid(i) { scalar_from_bits(typ, bits) } else { Null })
+      values.push(self.fixed_scalar(typ, width, valid(i)))
     }
   } else {
     self.field(107)
@@ -265,6 +481,9 @@ fn Writer::vector(
   typ : Type,
   values : Array[Value],
 ) -> Unit raise WireError {
+  if typ is Decimal(dec_width, scale) {
+    validate_decimal(dec_width, scale)
+  }
   self.field(100)
   let has_null = values.any(value => value == Null)
   self.fixed(if has_null { 1UL } else { 0UL }, 1)
@@ -286,7 +505,7 @@ fn Writer::vector(
   if width > 0 {
     self.index_field(102, (width * values.length()).to_uint64())
     for value in values {
-      self.fixed(scalar_bits(typ, value), width)
+      self.fixed_scalar(typ, width, value)
     }
   } else {
     let strings = []

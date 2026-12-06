@@ -52,19 +52,130 @@ fn store_json(value : Json) -> Bytes {
 }
 
 ///|
-fn display_value(value : @codec.Value) -> Json {
-  match value {
-    Null => Json::null()
-    Boolean(value) => Json::boolean(value)
-    Signed(value) => Json::string(value.to_string())
-    Unsigned(value) => Json::string(value.to_string())
-    Float(value) => Json::string(value.to_string())
-    Double(value) => Json::string(value.to_string())
-    Text(value) => Json::string(value)
-    Binary(value) =>
+fn format_decimal(upper : Int64, lower : UInt64, scale : Int32) -> String {
+  let value = (@bigint.BigInt::from_int64(upper) << 64) +
+    @bigint.BigInt::from_uint64(lower)
+  let negative = value < @bigint.BigInt::from_int(0)
+  let digits = value.abs().to_string()
+  if scale <= 0 {
+    return if negative { "-" + digits } else { digits }
+  }
+  let scale_int = scale.to_int()
+  let mut padded = digits
+  while padded.length() <= scale_int {
+    padded = "0" + padded
+  }
+  let cut = padded.length() - scale_int
+  let prefix = if negative { "-" } else { "" }
+  prefix +
+  padded[:cut].to_owned() +
+  "." +
+  padded[cut:padded.length()].to_owned()
+}
+
+///|
+fn pad_two_digits(value : Int32) -> String {
+  if value < 10 {
+    "0" + value.to_string()
+  } else {
+    value.to_string()
+  }
+}
+
+///|
+fn format_interval_fraction(micros : Int32) -> String {
+  if micros == 0 {
+    return ""
+  }
+  let mut digits = micros.to_string()
+  while digits.length() < 6 {
+    digits = "0" + digits
+  }
+  let mut end = digits.length()
+  while end > 0 && digits[end - 1] == '0' {
+    end -= 1
+  }
+  "." + digits[:end].to_owned()
+}
+
+///|
+fn format_interval(months : Int32, days : Int32, micros : Int64) -> String {
+  let parts : Array[String] = []
+  if months != 0 {
+    let years = months / 12
+    let rem_months = months % 12
+    if years != 0 {
+      parts.push(
+        years.to_string() +
+        (if years == 1 || years == -1 { " year" } else { " years" }),
+      )
+    }
+    if rem_months != 0 {
+      parts.push(
+        rem_months.to_string() +
+        (if rem_months == 1 || rem_months == -1 { " month" } else { " months" }),
+      )
+    }
+  }
+  if days != 0 {
+    parts.push(
+      days.to_string() +
+      (if days == 1 || days == -1 { " day" } else { " days" }),
+    )
+  }
+  if micros != 0L {
+    let negative = micros < 0L
+    let raw = @bigint.BigInt::from_int64(micros)
+    let magnitude = if negative { -raw } else { raw }
+    let million = @bigint.BigInt::from_int(1000000)
+    let total_seconds = magnitude / million
+    let frac = (magnitude % million).to_int()
+    let hour_secs = @bigint.BigInt::from_int(3600)
+    let hours = total_seconds / hour_secs
+    let rem_secs = (total_seconds % hour_secs).to_int()
+    let mins = rem_secs / 60
+    let secs = rem_secs % 60
+    let mut hh = hours.to_string()
+    if hh.length() < 2 {
+      hh = "0" + hh
+    }
+    let sign = if negative { "-" } else { "" }
+    parts.push(
+      sign +
+      hh +
+      ":" +
+      pad_two_digits(mins) +
+      ":" +
+      pad_two_digits(secs) +
+      format_interval_fraction(frac),
+    )
+  }
+  if parts.is_empty() {
+    "00:00:00"
+  } else {
+    parts.join(" ")
+  }
+}
+
+///|
+fn display_value(typ : @codec.Type, value : @codec.Value) -> Json {
+  match (typ, value) {
+    (_, Null) => Json::null()
+    (_, Boolean(value)) => Json::boolean(value)
+    (_, Signed(value)) => Json::string(value.to_string())
+    (_, Unsigned(value)) => Json::string(value.to_string())
+    (_, Float(value)) => Json::string(value.to_string())
+    (_, Double(value)) => Json::string(value.to_string())
+    (Decimal(_, scale), Decimal(upper, lower)) =>
+      Json::string(format_decimal(upper, lower, scale))
+    (_, Decimal(upper, lower)) => Json::string(format_decimal(upper, lower, 0))
+    (_, Text(value)) => Json::string(value)
+    (_, Binary(value)) =>
       Json::array(
         value.to_array().map(byte => Json::number(byte.to_int().to_double())),
       )
+    (_, Interval(months, days, micros)) =>
+      Json::string(format_interval(months, days, micros))
   }
 }
 
@@ -76,7 +187,11 @@ fn receive() -> Bytes raise {
       let rows = []
       for chunk in result.chunks {
         for i in 0..<chunk.rows {
-          rows.push(chunk.columns.map(column => display_value(column[i])))
+          rows.push(
+            chunk.columns.mapi((col_idx, column) => {
+              display_value(result.types[col_idx], column[i])
+            }),
+          )
         }
       }
       store_json({
