@@ -117,3 +117,310 @@ test "cancel releases a deferred result and keeps the connection usable" {
   let result = @transport.exchange_memory(c, s, c.query("SELECT 43"), 3L).unwrap()
   @debug.assert_eq(result.chunks[0].columns, [[@codec.Signed(43L)]])
 }
+
+///|
+fn raw_exchange(
+  server : @server.Server,
+  connection : String,
+  body : @codec.Body,
+  now_ms : Int64,
+  query~ : UInt64? = None,
+) -> @codec.Body raise {
+  let req = @codec.encode({ connection, query, body, })
+  @codec.decode(server.exchange(req, now_ms)).body
+}
+
+///|
+fn assert_int_range(
+  chunks : Array[@codec.Chunk],
+  start : Int64,
+  end : Int64,
+) -> Unit raise {
+  let mut expected = start
+  for chunk in chunks {
+    for value in chunk.columns[0] {
+      @debug.assert_eq(value, @codec.Signed(expected))
+      expected += 1L
+    }
+  }
+  assert_eq(expected, end)
+}
+
+///|
+test "pipelined out-of-order fetch, stale ack, huge ack, and past-end terminal" {
+  let c = @client.Client::new()
+  let s = @server.Server::new("secret", () => "local-session")
+  ignore(@transport.exchange_memory(c, s, c.connect("secret"), 0L))
+  let initial = @transport.exchange_memory(
+    c,
+    s,
+    c.query("SELECT i FROM range(6500) AS t(i)", inline_rows=Some(0UL)),
+    1L,
+  ).unwrap()
+  assert_true(initial.more)
+  assert_true(initial.chunks.is_empty())
+  // Pipelined out-of-order: batch 2 before batch 1.
+  let b2 = @transport.exchange_memory(c, s, c.fetch_batch(2UL, 0UL), 2L).unwrap()
+  assert_int_range(b2.chunks, 2048L, 4096L)
+  let b1 = @transport.exchange_memory(c, s, c.fetch_batch(1UL, 0UL), 3L).unwrap()
+  assert_int_range(b1.chunks, 0L, 2048L)
+  // Batch 3 acknowledges 1..2; batch 4 arrives with stale ack=0.
+  let b3 = @transport.exchange_memory(c, s, c.fetch_batch(3UL, 2UL), 4L).unwrap()
+  assert_int_range(b3.chunks, 4096L, 6144L)
+  let b4 = @transport.exchange_memory(c, s, c.fetch_batch(4UL, 0UL), 5L).unwrap()
+  assert_int_range(b4.chunks, 6144L, 6500L)
+  // Past-end total+1 and total+2 both return terminal total=4.
+  let qid : @codec.QueryId = { upper: 0L, lower: 1UL, }
+  @debug.assert_eq(
+    raw_exchange(s, "local-session", Fetch(qid, 5UL, 0UL), 6L),
+    @codec.Fetched({ types: [], chunks: [], index: None, total: Some(4UL), }),
+  )
+  @debug.assert_eq(
+    raw_exchange(s, "local-session", Fetch(qid, 6UL, 0UL), 7L),
+    @codec.Fetched({ types: [], chunks: [], index: None, total: Some(4UL), }),
+  )
+  // Batch index 0 is rejected.
+  let zero_index = raw_exchange(s, "local-session", Fetch(qid, 0UL, 0UL), 8L)
+  assert_true(
+    zero_index
+    is @codec.Error(
+      {
+        kind: "Invalid Input",
+        message: "FETCH_REQUEST is missing its batch index",
+        ..
+      },
+    ),
+  )
+  // Client accepts terminal on total+2 after receiving all batches.
+  let terminal = @transport.exchange_memory(c, s, c.fetch_batch(6UL, 4UL), 9L).unwrap()
+  assert_false(terminal.more)
+  assert_true(terminal.chunks.is_empty())
+  // Huge ack and huge index never overflow Int32.
+  @debug.assert_eq(
+    raw_exchange(
+      s,
+      "local-session",
+      Fetch(qid, 0xffffffffffffffffUL, 0xffffffffffffffffUL),
+      10L,
+    ),
+    @codec.Fetched({ types: [], chunks: [], index: None, total: Some(4UL), }),
+  )
+}
+
+///|
+test "pre-ACK retry succeeds and post-ACK retry returns error" {
+  let c = @client.Client::new()
+  let s = @server.Server::new("secret", () => "local-session")
+  ignore(@transport.exchange_memory(c, s, c.connect("secret"), 0L))
+  ignore(
+    @transport.exchange_memory(
+      c,
+      s,
+      c.query("SELECT i FROM range(4100) AS t(i)", inline_rows=Some(0UL)),
+      1L,
+    ),
+  )
+  let first = @transport.exchange_memory(c, s, c.fetch_batch(1UL, 0UL), 2L).unwrap()
+  let retry = @transport.exchange_memory(c, s, c.fetch_batch(1UL, 0UL), 3L).unwrap()
+  @debug.assert_eq(first.chunks, retry.chunks)
+  // Acknowledge batch 1 while fetching batch 2.
+  let second = @transport.exchange_memory(c, s, c.fetch_batch(2UL, 1UL), 4L).unwrap()
+  assert_int_range(second.chunks, 2048L, 4096L)
+  // Retrying acknowledged batch 1 must fail.
+  let post_ack = Ok(
+    @transport.exchange_memory(c, s, c.fetch_batch(1UL, 0UL), 5L),
+  ) catch {
+    e => Err(e)
+  }
+  guard post_ack is Err(@client.Remote(err)) else {
+    fail("expected remote error for post-ACK retry")
+  }
+  assert_eq(err.kind, "Invalid Input")
+  assert_eq(err.message, "Result batch has already been acknowledged")
+}
+
+///|
+test "cancel exact, wildcard, idempotent, mismatch, post-cancel interrupt, and reuse" {
+  let c = @client.Client::new()
+  let s = @server.Server::new("secret", () => "local-session")
+  ignore(@transport.exchange_memory(c, s, c.connect("secret"), 0L))
+  let wildcard : @codec.QueryId = { upper: 0L, lower: 0UL, }
+  let wrong_id : @codec.QueryId = { upper: 0L, lower: 999UL, }
+  // Wildcard on idle connection succeeds; wrong UUID fails.
+  @debug.assert_eq(
+    raw_exchange(s, "local-session", Cancel(wildcard), 1L),
+    @codec.Success,
+  )
+  let idle_wrong = raw_exchange(s, "local-session", Cancel(wrong_id), 2L)
+  assert_true(
+    idle_wrong
+    is @codec.Error(
+      {
+        kind: "Invalid Input",
+        message: "Attempted to cancel a different query",
+        ..
+      },
+    ),
+  )
+  // Start a multi-chunk query (sequence=1).
+  let q1 = @transport.exchange_memory(
+    c,
+    s,
+    c.query("SELECT i FROM range(5000) AS t(i)", inline_rows=Some(1UL)),
+    3L,
+  ).unwrap()
+  assert_true(q1.more)
+  assert_int_range(q1.chunks, 0L, 2048L)
+  // Wrong UUID cancel is rejected and leaves active stream intact.
+  let wrong_cancel = raw_exchange(s, "local-session", Cancel(wrong_id), 4L)
+  assert_true(
+    wrong_cancel
+    is @codec.Error(
+      {
+        kind: "Invalid Input",
+        message: "Attempted to cancel a different query",
+        ..
+      },
+    ),
+  )
+  let b1 = @transport.exchange_memory(c, s, c.fetch(), 5L).unwrap()
+  assert_int_range(b1.chunks, 2048L, 4096L)
+  // Exact UUID cancel succeeds and clears client cursor.
+  ignore(@transport.exchange_memory(c, s, c.cancel(), 6L))
+  let local_after = Ok(c.fetch()) catch { e => Err(e) }
+  assert_true(local_after is Err(@client.State(_)))
+  // Idempotent repeat cancel of the same UUID succeeds.
+  let q1_id : @codec.QueryId = { upper: 0L, lower: 1UL, }
+  @debug.assert_eq(
+    raw_exchange(s, "local-session", Cancel(q1_id), 7L),
+    @codec.Success,
+  )
+  // Post-cancel Fetch returns Interrupt error.
+  let after_cancel_fetch = raw_exchange(
+    s,
+    "local-session",
+    Fetch(q1_id, 2UL, 1UL),
+    8L,
+  )
+  assert_true(
+    after_cancel_fetch
+    is @codec.Error(
+      { kind: "INTERRUPT", message: "Interrupted: query was cancelled", .. },
+    ),
+  )
+  // Reuse same connection, cancel via wildcard, verify Client::fetch sees INTERRUPT.
+  ignore(
+    @transport.exchange_memory(
+      c,
+      s,
+      c.query("SELECT i FROM range(4100) AS t(i)", inline_rows=Some(0UL)),
+      9L,
+    ),
+  )
+  @debug.assert_eq(
+    raw_exchange(s, "local-session", Cancel(wildcard), 10L),
+    @codec.Success,
+  )
+  let client_interrupt = Ok(@transport.exchange_memory(c, s, c.fetch(), 11L)) catch {
+    e => Err(e)
+  }
+  guard client_interrupt is Err(@client.Remote(err)) else {
+    fail("expected INTERRUPT error on post-cancel fetch")
+  }
+  assert_eq(err.kind, "INTERRUPT")
+  // Connection remains reusable after cancelled fetch.
+  let followup = @transport.exchange_memory(c, s, c.query("SELECT 43"), 12L).unwrap()
+  @debug.assert_eq(followup.chunks[0].columns, [[@codec.Signed(43L)]])
+}
+
+///|
+test "repeated client_query_id on Prepare, inline_rows boundary overshoot, and Ack" {
+  let c = @client.Client::new()
+  let s = @server.Server::new("secret", () => "local-session")
+  ignore(@transport.exchange_memory(c, s, c.connect("secret"), 0L))
+  // Repeated client_query_id (query=Some(1UL)) is allowed across Prepares.
+  let p1 = raw_exchange(
+    s,
+    "local-session",
+    Prepare("SELECT 1", { upper: 0L, lower: 10UL, }, None),
+    1L,
+    query=Some(1UL),
+  )
+  let p2 = raw_exchange(
+    s,
+    "local-session",
+    Prepare("SELECT 2", { upper: 0L, lower: 11UL, }, None),
+    2L,
+    query=Some(1UL),
+  )
+  assert_true(p1 is @codec.Prepared(_, _))
+  assert_true(p2 is @codec.Prepared(_, _))
+  // inline_rows=Some(2500UL) drains 2 chunks (4096 rows) before stopping.
+  let initial = @transport.exchange_memory(
+    c,
+    s,
+    c.query("SELECT i FROM range(5000) AS t(i)", inline_rows=Some(2500UL)),
+    3L,
+  ).unwrap()
+  assert_eq(initial.chunks.length(), 2)
+  assert_true(initial.more)
+  assert_int_range(initial.chunks, 0L, 4096L)
+  let rest = @transport.exchange_memory(c, s, c.fetch(), 4L).unwrap()
+  assert_int_range(rest.chunks, 4096L, 5000L)
+  let terminal = @transport.exchange_memory(c, s, c.fetch(), 5L).unwrap()
+  assert_false(terminal.more)
+  // Explicit Ack returns Success for both nonzero and zero QueryId.
+  assert_true(
+    @transport.exchange_memory(c, s, c.ack({ upper: 0L, lower: 1UL, }), 6L)
+    is None,
+  )
+  assert_true(
+    @transport.exchange_memory(c, s, c.ack({ upper: 0L, lower: 0UL, }), 7L)
+    is None,
+  )
+}
+
+///|
+test "out-of-order fetch_batch preserves contiguous ack frontier and rejects skipped terminal completion" {
+  let c = @client.Client::new()
+  let s = @server.Server::new("secret", () => "local-session")
+  ignore(@transport.exchange_memory(c, s, c.connect("secret"), 0L))
+  // 4100 rows with inline_rows=0 produces 3 batches (2048 + 2048 + 4).
+  ignore(
+    @transport.exchange_memory(
+      c,
+      s,
+      c.query("SELECT i FROM range(4100) AS t(i)", inline_rows=Some(0UL)),
+      1L,
+    ),
+  )
+  // Fetch batch 2 first (skipping batch 1).
+  let b2 = @transport.exchange_memory(c, s, c.fetch_batch(2UL, 0UL), 2L).unwrap()
+  assert_int_range(b2.chunks, 2048L, 4096L)
+  // Sequential fetch() must ask for missing batch 1 with ack=0 (not ack batch 1 away).
+  let b1 = @transport.exchange_memory(c, s, c.fetch(), 3L).unwrap()
+  assert_int_range(b1.chunks, 0L, 2048L)
+  // Now sequential fetch() skips already-received batch 2 and asks for batch 3 with ack=2.
+  let b3 = @transport.exchange_memory(c, s, c.fetch(), 4L).unwrap()
+  assert_int_range(b3.chunks, 4096L, 4100L)
+  let terminal = @transport.exchange_memory(c, s, c.fetch(), 5L).unwrap()
+  assert_false(terminal.more)
+
+  // Now verify terminal completion fails if batch 1 was genuinely skipped.
+  ignore(
+    @transport.exchange_memory(
+      c,
+      s,
+      c.query("SELECT i FROM range(4000) AS t(i)", inline_rows=Some(0UL)),
+      6L,
+    ),
+  )
+  let skip_b2 = @transport.exchange_memory(c, s, c.fetch_batch(2UL, 0UL), 7L).unwrap()
+  assert_int_range(skip_b2.chunks, 2048L, 4000L)
+  let premature = Ok(
+    @transport.exchange_memory(c, s, c.fetch_batch(3UL, 0UL), 8L),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(premature is Err(@client.State("invalid terminal batch count")))
+}

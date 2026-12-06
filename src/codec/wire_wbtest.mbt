@@ -84,3 +84,70 @@ test "unsigned and signed LEB128 bit patterns round-trip over 1024 generated val
     assert_eq(reader.position, reader.bytes.length())
   }
 }
+
+///|
+test "Ack omits default zero QueryId and round-trips nonzero QueryId" {
+  let zero_msg : Message = {
+    connection: "c1",
+    query: None,
+    body: Ack({ upper: 0L, lower: 0UL, }),
+  }
+  let zero_bytes = encode(zero_msg)
+  assert_eq(
+    zero_bytes, b"\x01\x00\x0f\x02\x00\x02c1\x03\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\xff\xff\xff\xff",
+  )
+  @debug.assert_eq(decode(zero_bytes), zero_msg)
+  // An explicit zero field 1 from a peer decodes identically.
+  let explicit_zero = b"\x01\x00\x0f\x02\x00\x02c1\x03\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\xff\xff\x01\x00\x00\x00\xff\xff"
+  @debug.assert_eq(decode(explicit_zero), zero_msg)
+  let ids : Array[QueryId] = [
+    { upper: 0L, lower: 1UL, },
+    { upper: 1L, lower: 0UL, },
+    { upper: -9223372036854775808L, lower: 0xffffffffffffffffUL, },
+  ]
+  for id in ids {
+    let msg : Message = { connection: "c1", query: None, body: Ack(id), }
+    let bytes = encode(msg)
+    assert_true(bytes.length() > zero_bytes.length())
+    @debug.assert_eq(decode(bytes), msg)
+    for end in 0..<bytes.length() {
+      let result = Ok(decode(bytes[:end].to_owned())) catch { e => Err(e) }
+      assert_true(result is Err(_))
+    }
+    let with_query : Message = {
+      connection: "c1",
+      query: Some(7UL),
+      body: Ack(id),
+    }
+    @debug.assert_eq(decode(encode(with_query)), with_query)
+  }
+}
+
+///|
+test "Fetched batch and terminal payloads round-trip" {
+  let batch_msg : Message = {
+    connection: "c1",
+    query: Some(2UL),
+    body: Fetched({
+      types: [Integer, Varchar],
+      chunks: [
+        { rows: 2, columns: [[Signed(1L), Null], [Text("a"), Text("b")]], },
+      ],
+      index: Some(2UL),
+      total: None,
+    }),
+  }
+  let batch_bytes = encode(batch_msg)
+  @debug.assert_eq(decode(batch_bytes), batch_msg)
+  for end in 0..<batch_bytes.length() {
+    let result = Ok(decode(batch_bytes[:end].to_owned())) catch { e => Err(e) }
+    assert_true(result is Err(_))
+  }
+  let terminal_msg : Message = {
+    connection: "c1",
+    query: None,
+    body: Fetched({ types: [], chunks: [], index: None, total: Some(5UL), }),
+  }
+  let terminal_bytes = encode(terminal_msg)
+  @debug.assert_eq(decode(terminal_bytes), terminal_msg)
+}

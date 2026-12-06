@@ -10,7 +10,9 @@ priv struct ResultCursor {
   query_id : @codec.QueryId
   names : Array[String]
   types : Array[@codec.Type]
-  mut next : UInt64
+  mut contiguous_received : UInt64
+  received_sparse : Map[UInt64, Unit]
+  mut received_count : UInt64
 }
 
 ///|
@@ -99,9 +101,30 @@ pub fn Client::query(
 }
 
 ///|
+pub fn Client::fetch_batch(
+  self : Client,
+  index : UInt64,
+  ack : UInt64,
+) -> Bytes raise {
+  guard self.cursor is Some(cursor) else { raise State("no active result") }
+  if index == 0UL || ack >= index {
+    raise State("invalid batch index or acknowledgment")
+  }
+  self.start(Fetch(cursor.query_id, index, ack))
+}
+
+///|
 pub fn Client::fetch(self : Client) -> Bytes raise {
   guard self.cursor is Some(cursor) else { raise State("no active result") }
-  self.start(Fetch(cursor.query_id, cursor.next, cursor.next - 1UL))
+  self.fetch_batch(cursor.contiguous_received + 1UL, cursor.contiguous_received)
+}
+
+///|
+pub fn Client::ack(self : Client, id : @codec.QueryId) -> Bytes raise {
+  if !self.connected() {
+    raise State("connection required")
+  }
+  self.start(Ack(id))
 }
 
 ///|
@@ -161,15 +184,22 @@ pub fn Client::receive(
           query_id: id,
           types: result.types.copy(),
           names: result.names.copy(),
-          next: 1UL,
+          contiguous_received: 0UL,
+          received_sparse: {},
+          received_count: 0UL,
         })
       }
       Some(result)
     }
-    (Fetch(_, index, _), Fetched(batch)) => {
+    (Fetch(_, requested_index, _), Fetched(batch)) => {
       guard self.cursor is Some(cursor) else { raise State("no active result") }
       if batch.chunks.is_empty() {
-        if batch.total != Some(index - 1UL) || batch.index is Some(_) {
+        guard batch.index is None &&
+          batch.total is Some(total) &&
+          requested_index > total &&
+          cursor.contiguous_received == total &&
+          cursor.received_count == total &&
+          cursor.received_sparse.is_empty() else {
           self.reset()
           raise State("invalid terminal batch count")
         }
@@ -181,14 +211,32 @@ pub fn Client::receive(
           more: false,
         })
       } else {
-        if batch.index != Some(index) ||
+        if batch.index != Some(requested_index) ||
           batch.total is Some(_) ||
           batch.types != cursor.types ||
-          index == 0xfffffffffffffffeUL {
+          requested_index >= 0xfffffffffffffffeUL {
           self.reset()
           raise State("out-of-order batch or schema mismatch")
         }
-        cursor.next = index + 1UL
+        if requested_index == cursor.contiguous_received + 1UL {
+          cursor.contiguous_received = requested_index
+          cursor.received_count += 1UL
+          while cursor.received_sparse.contains(
+                  cursor.contiguous_received + 1UL,
+                ) {
+            let next_idx = cursor.contiguous_received + 1UL
+            cursor.received_sparse.remove(next_idx)
+            cursor.contiguous_received = next_idx
+          }
+        } else if requested_index > cursor.contiguous_received &&
+          !cursor.received_sparse.contains(requested_index) {
+          if cursor.received_sparse.length() >= 1024 {
+            self.reset()
+            raise State("too many out-of-order batches")
+          }
+          cursor.received_sparse[requested_index] = ()
+          cursor.received_count += 1UL
+        }
         Some({
           types: cursor.types.copy(),
           names: cursor.names.copy(),
@@ -201,6 +249,7 @@ pub fn Client::receive(
       self.cursor = None
       None
     }
+    (Ack(_), Success) => None
     (Disconnect, Success) => {
       self.reset()
       None

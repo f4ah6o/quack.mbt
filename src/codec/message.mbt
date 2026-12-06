@@ -54,6 +54,7 @@ pub(all) enum Body {
   Fetch(QueryId, UInt64, UInt64)
   Fetched(Batch)
   Cancel(QueryId)
+  Ack(QueryId)
   Disconnect
   Heartbeat
   Success
@@ -78,6 +79,7 @@ fn Body::tag(self : Body) -> UInt64 {
     Fetch(_, _, _) => 7UL
     Fetched(_) => 8UL
     Cancel(_) => 12UL
+    Ack(_) => 15UL
     Success => 10UL
     Disconnect => 11UL
     Heartbeat => 16UL
@@ -86,11 +88,28 @@ fn Body::tag(self : Body) -> UInt64 {
 }
 
 ///|
-fn Reader::query_id(self : Reader, field : Int32) -> QueryId raise WireError {
-  self.field(field)
+fn Reader::query_id_value(self : Reader) -> QueryId raise WireError {
   let upper = self.sleb()
   let lower = self.uleb()
   { upper, lower, }
+}
+
+///|
+fn Reader::query_id(self : Reader, field : Int32) -> QueryId raise WireError {
+  self.field(field)
+  self.query_id_value()
+}
+
+///|
+fn Reader::optional_query_id(
+  self : Reader,
+  field : Int32,
+) -> QueryId raise WireError {
+  if self.optional(field) {
+    self.query_id_value()
+  } else {
+    { upper: 0L, lower: 0UL, }
+  }
 }
 
 ///|
@@ -241,6 +260,7 @@ pub fn encode(message : Message) -> Bytes raise WireError {
       }
     }
     Cancel(id) => writer.query_id(1, id)
+    Ack(id) => if id != { upper: 0L, lower: 0UL, } { writer.query_id(1, id) }
     Error(error) => {
       writer.text_field(1, error.message)
       writer.text_field(2, error.kind)
@@ -364,6 +384,7 @@ pub fn decode(bytes : Bytes) -> Message raise WireError {
       Fetch(id, index, ack)
     }
     12UL => Cancel(reader.query_id(1))
+    15UL => Ack(reader.optional_query_id(1))
     10UL => Success
     11UL => Disconnect
     16UL => Heartbeat
