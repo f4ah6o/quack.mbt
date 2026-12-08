@@ -58,6 +58,69 @@ pub async fn exchange(origin : String, bytes : Bytes) -> Bytes {
 }
 
 ///|
+#borrow(host, body, out_status)
+extern "C" fn c_http_post_sync(
+  host : Bytes,
+  host_len : Int32,
+  port : Int32,
+  body : Bytes,
+  body_len : Int32,
+  max_bytes : Int32,
+  out_status : FixedArray[Int32],
+) -> Bytes = "quack_http_post_sync"
+
+///|
+pub fn exchange_sync(origin : String, bytes : Bytes) -> Bytes raise {
+  let stripped = if origin.has_prefix("http://") {
+    let sb = StringBuilder()
+    for i in 7..<origin.length() {
+      sb.write_char(origin[i].to_int().unsafe_to_char())
+    }
+    sb.to_string()
+  } else {
+    origin
+  }
+  let mut colon = -1
+  for i in 0..<stripped.length() {
+    if stripped[i] == ':' {
+      colon = i
+    }
+  }
+  guard colon > 0 && colon + 1 < stripped.length() else { raise HttpStatus(-1) }
+  let host_sb = StringBuilder()
+  for i in 0..<colon {
+    host_sb.write_char(stripped[i].to_int().unsafe_to_char())
+  }
+  let port_sb = StringBuilder()
+  for i in (colon + 1)..<stripped.length() {
+    let ch = stripped[i]
+    if ch == '/' {
+      break
+    }
+    port_sb.write_char(ch.to_int().unsafe_to_char())
+  }
+  let host_bytes = @utf8.encode(host_sb.to_string())
+  let port = @string.parse_int(port_sb.to_string(), radix=10)
+  let status : FixedArray[Int32] = [0]
+  let resp = c_http_post_sync(
+    host_bytes,
+    host_bytes.length(),
+    port,
+    bytes,
+    bytes.length(),
+    @codec.max_message_bytes,
+    status,
+  )
+  if status[0] == -7 {
+    raise BodyLimit
+  }
+  if status[0] != 200 {
+    raise HttpStatus(status[0])
+  }
+  resp
+}
+
+///|
 async fn answer(
   conn : @http.ServerConnection,
   status : Int32,

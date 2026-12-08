@@ -1,0 +1,11 @@
+import {
+  "f4ah6o/duckdb/engine",
+  "f4ah6o/quack/backend",
+  "f4ah6o/quack/client",
+  "f4ah6o/quack/codec",
+  "moonbitlang/core/debug",
+}
+
+import {
+  "f4ah6o/quack/server",
+} for "test"

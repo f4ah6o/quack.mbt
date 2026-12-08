@@ -52,6 +52,7 @@ priv struct Stream {
   id : @codec.QueryId
   types : Array[@codec.Type]
   inner : @backend.ResultStream
+  ephemeral_catalog : String?
   mut retained : Array[RetainedBatch]
   mut acknowledged : UInt64
   mut next_batch_index : UInt64
@@ -61,7 +62,23 @@ priv struct Stream {
 }
 
 ///|
+priv struct InboundSend {
+  stream_id : String
+  query_id : @codec.QueryId
+  sql_before : String
+  sql_after : String
+  schema_names : Array[String]
+  schema_types : Array[@engine.LogicalType]
+  batches : Map[UInt64, Array[@codec.Chunk]]
+  mut wire_types : Array[@codec.Type]
+  mut total_batches : UInt64?
+  mut buffered_bytes : Int64
+  mut error : String?
+}
+
+///|
 priv struct Session {
+  conn : @engine.Connection
   lease_ms : Int64
   client_id_hash : String
   mut last_seen : Int64
@@ -73,6 +90,7 @@ priv struct Session {
   mut token_gen : UInt64
   mut abort_error : String?
   mut stream : Stream?
+  mut inbound_send : InboundSend?
 }
 
 ///|
@@ -82,6 +100,7 @@ struct Server {
   connection_id : () -> String
   limits : ServerLimits
   sessions : Map[String, Session]
+  mut send_catalog_seq : UInt64
   mut total_buffered_bytes : Int64
   mut peak_buffered_bytes : Int64
   mut total_retained_batches : Int32
@@ -130,6 +149,7 @@ pub fn Server::new(
     connection_id,
     limits,
     sessions: {},
+    send_catalog_seq: 0UL,
     total_buffered_bytes: 0L,
     peak_buffered_bytes: 0L,
     total_retained_batches: 0,
@@ -139,6 +159,11 @@ pub fn Server::new(
     expired_sessions: 0L,
     expired_streams: 0L,
   }
+}
+
+///|
+pub fn Server::database(self : Server) -> @engine.Database {
+  self.db
 }
 
 ///|
@@ -242,11 +267,24 @@ fn hash_client_id(client_id : String) -> String {
 fn Server::free_stream(self : Server, session : Session) -> Unit {
   if session.stream is Some(stream) {
     stream.inner.close()
+    if stream.ephemeral_catalog is Some(cat_name) {
+      ignore(self.db.detach_catalog(cat_name))
+    }
     self.total_buffered_bytes -= stream.buffered_bytes
     self.total_retained_batches -= stream.retained.length()
     stream.retained.clear()
     stream.buffered_bytes = 0L
     session.stream = None
+  }
+}
+
+///|
+fn Server::free_inbound_send(self : Server, session : Session) -> Unit {
+  if session.inbound_send is Some(inbound) {
+    self.total_buffered_bytes -= inbound.buffered_bytes
+    inbound.buffered_bytes = 0L
+    inbound.batches.clear()
+    session.inbound_send = None
   }
 }
 
@@ -304,11 +342,13 @@ fn Server::attach_stream(
   inner : @backend.ResultStream,
   first_deferred : @codec.Chunk,
   now_ms : Int64,
+  ephemeral_catalog~ : String? = None,
 ) -> Unit {
   let stream : Stream = {
     id,
     types: inner.types(),
     inner,
+    ephemeral_catalog,
     retained: [],
     acknowledged: 0UL,
     next_batch_index: 2UL,
@@ -335,6 +375,7 @@ pub fn Server::expire(self : Server, now_ms : Int64) -> Unit {
         }
         session.cancel_token = None
         self.free_stream(session)
+        self.free_inbound_send(session)
         session.query_state = "expired"
         session.abort_error = Some("Interrupted: result stream expired")
         self.expired_streams += 1L
@@ -348,6 +389,8 @@ pub fn Server::expire(self : Server, now_ms : Int64) -> Unit {
       }
       session.cancel_token = None
       self.free_stream(session)
+      self.free_inbound_send(session)
+      session.conn.close()
       self.sessions.remove(id)
       self.expired_sessions += 1L
     }
@@ -362,6 +405,8 @@ pub fn Server::close(self : Server) -> Unit {
     }
     session.cancel_token = None
     self.free_stream(session)
+    self.free_inbound_send(session)
+    session.conn.close()
   }
   self.sessions.clear()
 }
@@ -913,6 +958,380 @@ pub fn ExchangeJob::step(
 }
 
 ///|
+fn find_substring_ci(
+  haystack : String,
+  needle : String,
+  start : Int32,
+) -> Int32? {
+  let h = haystack.to_lower()
+  let n = needle.to_lower()
+  let hlen = h.length()
+  let nlen = n.length()
+  if nlen == 0 || start < 0 || start + nlen > hlen {
+    return None
+  }
+  let mut in_single = false
+  let mut in_double = false
+  let mut i = start
+  while i <= hlen - nlen {
+    let ch = h[i]
+    if in_single {
+      if ch == '\'' {
+        if i + 1 < hlen && h[i + 1] == '\'' {
+          i += 2
+          continue
+        }
+        in_single = false
+      }
+      i += 1
+      continue
+    }
+    if in_double {
+      if ch == '"' {
+        if i + 1 < hlen && h[i + 1] == '"' {
+          i += 2
+          continue
+        }
+        in_double = false
+      }
+      i += 1
+      continue
+    }
+    if ch == '\'' {
+      in_single = true
+      i += 1
+      continue
+    }
+    if ch == '"' {
+      in_double = true
+      i += 1
+      continue
+    }
+    let mut matched = true
+    for j in 0..<nlen {
+      if h[i + j] != n[j] {
+        matched = false
+        break
+      }
+    }
+    if matched {
+      return Some(i)
+    }
+    i += 1
+  }
+  None
+}
+
+///|
+fn find_matching_paren(s : String, open_pos : Int32) -> Int32? {
+  let len = s.length()
+  let mut depth = 0
+  let mut in_single = false
+  let mut in_double = false
+  let mut i = open_pos
+  while i < len {
+    let ch = s[i]
+    if in_single {
+      if ch == '\'' {
+        if i + 1 < len && s[i + 1] == '\'' {
+          i += 2
+          continue
+        }
+        in_single = false
+      }
+      i += 1
+      continue
+    }
+    if in_double {
+      if ch == '"' {
+        if i + 1 < len && s[i + 1] == '"' {
+          i += 2
+          continue
+        }
+        in_double = false
+      }
+      i += 1
+      continue
+    }
+    if ch == '\'' {
+      in_single = true
+    } else if ch == '"' {
+      in_double = true
+    } else if ch == '(' {
+      depth += 1
+    } else if ch == ')' {
+      depth -= 1
+      if depth == 0 {
+        return Some(i)
+      }
+    }
+    i += 1
+  }
+  None
+}
+
+///|
+fn parse_single_quoted_literal(s : String, start : Int32) -> (String, Int32)? {
+  let len = s.length()
+  let mut i = start
+  while i < len && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+    i += 1
+  }
+  if i >= len || s[i] != '\'' {
+    return None
+  }
+  i += 1
+  let sb = StringBuilder()
+  while i < len {
+    let ch = s[i]
+    if ch == '\'' {
+      if i + 1 < len && s[i + 1] == '\'' {
+        sb.write_char('\'')
+        i += 2
+        continue
+      }
+      return Some((sb.to_string(), i + 1))
+    }
+    sb.write_char(ch.to_int().unsafe_to_char())
+    i += 1
+  }
+  None
+}
+
+///|
+fn slice_str(s : String, start : Int32, end : Int32) -> String {
+  let sb = StringBuilder()
+  for i in start..<end {
+    sb.write_char(s[i].to_int().unsafe_to_char())
+  }
+  sb.to_string()
+}
+
+///|
+/// Parse `scan_data_from_quack_client('<stream_id>', NULL::STRUCT(col0 T0, ...), ...)`
+/// into `(sql_before, sql_after, stream_id, col_names, col_types)`.
+fn parse_scan_data_call(
+  sql : String,
+) -> (String, String, String, Array[String], Array[@engine.LogicalType])? {
+  let fn_name = "scan_data_from_quack_client("
+  guard find_substring_ci(sql, fn_name, 0) is Some(call_start) else {
+    return None
+  }
+  let open_pos = call_start + fn_name.length() - 1
+  guard find_matching_paren(sql, open_pos) is Some(close_pos) else {
+    return None
+  }
+  guard parse_single_quoted_literal(sql, open_pos + 1)
+    is Some((stream_id, after_id)) else {
+    return None
+  }
+  let args_rest = slice_str(sql, after_id, close_pos)
+  guard find_substring_ci(args_rest, "struct(", 0) is Some(struct_start) else {
+    return None
+  }
+  let struct_open = struct_start + 6
+  guard find_matching_paren(args_rest, struct_open) is Some(struct_close) else {
+    return None
+  }
+  let fields_sql = slice_str(args_rest, struct_open + 1, struct_close)
+  let ddl = "CREATE TABLE __quack_send_schema(" + fields_sql + ")"
+  match @engine.parse_sql(ddl) {
+    Ok(CreateTable(columns~, ..)) => {
+      let names : Array[String] = []
+      let types : Array[@engine.LogicalType] = []
+      for col in columns {
+        names.push(col.0)
+        types.push(col.1)
+      }
+      let sql_before = slice_str(sql, 0, call_start)
+      let sql_after = slice_str(sql, close_pos + 1, sql.length())
+      Some((sql_before, sql_after, stream_id, names, types))
+    }
+    _ => None
+  }
+}
+
+///|
+fn Server::handle_send_data(
+  self : Server,
+  session : Session,
+  send : @codec.SendData,
+) -> @codec.Message {
+  guard session.inbound_send is Some(inbound) &&
+    inbound.stream_id == send.stream_id else {
+    return failure("Invalid Input", "No active data stream '\{send.stream_id}'")
+  }
+  if inbound.error is Some(err) {
+    return failure("Invalid Input", err)
+  }
+  if !send.chunks.is_empty() {
+    guard send.batch_index is Some(batch_idx) && batch_idx > 0UL else {
+      return failure(
+        "Invalid Input", "send_data_request is missing its batch index",
+      )
+    }
+    if !inbound.batches.contains(batch_idx) {
+      if !inbound.wire_types.is_empty() && send.types != inbound.wire_types {
+        inbound.error = Some("send_data schema mismatch")
+        return failure("Invalid Input", "send_data schema mismatch")
+      }
+      let mut batch_bytes = 0L
+      for chunk in send.chunks {
+        batch_bytes += estimate_chunk_bytes(chunk)
+      }
+      if inbound.buffered_bytes + batch_bytes >
+        self.limits.max_stream_buffered_bytes.to_int64() ||
+        self.total_buffered_bytes + batch_bytes >
+        self.limits.max_server_buffered_bytes.to_int64() {
+        self.backpressure_rejections += 1L
+        return failure("Out of Memory", "Send data buffer limit exceeded")
+      }
+      inbound.wire_types = send.types.copy()
+      inbound.batches[batch_idx] = send.chunks
+      inbound.buffered_bytes += batch_bytes
+      self.total_buffered_bytes += batch_bytes
+      if self.total_buffered_bytes > self.peak_buffered_bytes {
+        self.peak_buffered_bytes = self.total_buffered_bytes
+      }
+    }
+  }
+  if send.total_batches is Some(total) {
+    if inbound.total_batches is Some(prev) {
+      if prev != total {
+        inbound.error = Some("Conflicting terminal batch count")
+        return failure("Invalid Input", "Conflicting terminal batch count")
+      }
+      return response(SendDataResponse(None))
+    }
+    let mut missing = false
+    for idx = 1UL; idx <= total; idx = idx + 1UL {
+      if !inbound.batches.contains(idx) {
+        missing = true
+        break
+      }
+    }
+    if missing {
+      inbound.error = Some("Incomplete send_data stream")
+      return failure("Invalid Input", "Incomplete send_data stream")
+    }
+    inbound.total_batches = Some(total)
+  }
+  response(SendDataResponse(None))
+}
+
+///|
+fn Server::materialize_inbound_send(
+  self : Server,
+  session : Session,
+  inbound : InboundSend,
+  now_ms : Int64,
+) -> @codec.Message? {
+  if inbound.error is Some(err) {
+    self.free_inbound_send(session)
+    return Some(failure("Invalid Input", err))
+  }
+  guard inbound.total_batches is Some(total) else {
+    return Some(
+      failure("Invalid Input", "Send data stream has not finished yet"),
+    )
+  }
+  let engine_chunks : Array[@engine.Chunk] = []
+  for idx = 1UL; idx <= total; idx = idx + 1UL {
+    match inbound.batches.get(idx) {
+      Some(wire_chunks) =>
+        for chunk in wire_chunks {
+          let engine_chunk = @backend.from_wire_chunk(
+            inbound.schema_types,
+            chunk,
+          ) catch {
+            error => {
+              self.free_inbound_send(session)
+              apply_execution_error_to_session(session, error)
+              return Some(execution_error_message(error))
+            }
+          }
+          engine_chunks.push(engine_chunk)
+        }
+      None => {
+        self.free_inbound_send(session)
+        return Some(failure("Invalid Input", "Incomplete send_data stream"))
+      }
+    }
+  }
+  let query_id = inbound.query_id
+  let sql_before = inbound.sql_before
+  let sql_after = inbound.sql_after
+  let schema_names = inbound.schema_names
+  let schema_types = inbound.schema_types
+  self.free_inbound_send(session)
+  self.send_catalog_seq += 1UL
+  let cat_name = "__quack_send_" + self.send_catalog_seq.to_string()
+  let ext_table : @engine.ExternalTable = {
+    catalog: cat_name,
+    schema: "main",
+    name: "data",
+    columns: schema_names,
+    types: schema_types,
+    scan: fn(_) { Ok(engine_chunks) },
+    insert: None,
+  }
+  let ext_cat : @engine.ExternalCatalog = {
+    name: cat_name,
+    list_schemas: fn() { Ok([]) },
+    list_tables: fn(_) { Ok([]) },
+    lookup_table: fn(schema, table) {
+      if schema.to_lower() == "main" && table.to_lower() == "data" {
+        Ok(Some(ext_table))
+      } else {
+        Ok(None)
+      }
+    },
+    on_begin: None,
+    on_commit: None,
+    on_rollback: None,
+    execute_ddl: None,
+  }
+  match self.db.attach_catalog(ext_cat) {
+    Ok(_) => ()
+    Err(error) => {
+      let exec_err = @backend.map_engine_error(error)
+      apply_execution_error_to_session(session, exec_err)
+      return Some(execution_error_message(exec_err))
+    }
+  }
+  let rewritten = sql_before +
+    "\"" +
+    cat_name +
+    "\".\"main\".\"data\"" +
+    sql_after
+  let inner = @backend.open_stream_on(
+    session.conn,
+    rewritten,
+    cancel=session.cancel_token,
+  ) catch {
+    error => {
+      ignore(self.db.detach_catalog(cat_name))
+      apply_execution_error_to_session(session, error)
+      return Some(execution_error_message(error))
+    }
+  }
+  let stream : Stream = {
+    id: query_id,
+    types: inner.types(),
+    inner,
+    ephemeral_catalog: Some(cat_name),
+    retained: [],
+    acknowledged: 0UL,
+    next_batch_index: 1UL,
+    exhausted: false,
+    buffered_bytes: 0L,
+    last_used_ms: now_ms,
+  }
+  session.stream = Some(stream)
+  None
+}
+
+///|
 fn Server::handle_connect(
   self : Server,
   connect : @codec.Connect,
@@ -937,6 +1356,7 @@ fn Server::handle_connect(
     return failure("Internal", "host produced an invalid connection identity")
   }
   self.sessions[id] = {
+    conn: @backend.open_connection(self.db),
     lease_ms: connect.heartbeat.reinterpret_as_int64() * 1000L,
     client_id_hash: hash_client_id(connect.client_id),
     last_seen: now_ms,
@@ -948,6 +1368,7 @@ fn Server::handle_connect(
     token_gen: 0UL,
     abort_error: None,
     stream: None,
+    inbound_send: None,
   }
   response(
     Connected({
@@ -975,12 +1396,14 @@ fn Server::handle_non_prepare(
   session.last_seen = now_ms
   match request.body {
     Fetch(id, index, ack) => self.fetch(session, id, index, ack, now_ms)
+    SendData(send) => self.handle_send_data(session, send)
     Cancel(id) => {
       let is_wildcard = id == { upper: 0L, lower: 0UL, }
       if !is_wildcard && session.active_query_id != Some(id) {
         failure("Invalid Input", "Attempted to cancel a different query")
       } else {
         let had_active = session.stream is Some(_) ||
+          session.inbound_send is Some(_) ||
           (
             session.cancel_token is Some(token) &&
             !token.is_cancelled() &&
@@ -991,6 +1414,7 @@ fn Server::handle_non_prepare(
         }
         session.cancel_token = None
         self.free_stream(session)
+        self.free_inbound_send(session)
         if session.active_query_id is Some(_) {
           session.query_state = "cancelled"
           session.abort_error = Some("Interrupted: query was cancelled")
@@ -1024,6 +1448,8 @@ fn Server::handle_non_prepare(
       }
       session.cancel_token = None
       self.free_stream(session)
+      self.free_inbound_send(session)
+      session.conn.close()
       self.sessions.remove(request.connection)
       response(Success)
     }
@@ -1040,6 +1466,13 @@ fn Server::fetch(
   ack : UInt64,
   now_ms : Int64,
 ) -> @codec.Message {
+  if session.stream is None &&
+    session.inbound_send is Some(inbound) &&
+    inbound.query_id == id {
+    if self.materialize_inbound_send(session, inbound, now_ms) is Some(err_msg) {
+      return err_msg
+    }
+  }
   if session.stream is None &&
     session.active_query_id == Some(id) &&
     session.abort_error is Some(msg) {
@@ -1089,6 +1522,9 @@ fn Server::fetch(
       None => {
         stream.exhausted = true
         stream.inner.close()
+        if stream.ephemeral_catalog is Some(cat_name) {
+          ignore(self.db.detach_catalog(cat_name))
+        }
         session.cancel_token = None
         session.query_state = "finished"
       }
@@ -1144,6 +1580,7 @@ pub fn Server::start_exchange(
       prev.cancel()
     }
     self.free_stream(session)
+    self.free_inbound_send(session)
     let token = @engine.CancelToken::new()
     session.token_gen += 1UL
     let token_gen = session.token_gen
@@ -1153,6 +1590,28 @@ pub fn Server::start_exchange(
     session.active_query_id = Some(id)
     session.query_started_ms = now_ms
     session.abort_error = None
+    if parse_scan_data_call(sql)
+      is Some((sql_before, sql_after, stream_id, schema_names, schema_types)) {
+      session.inbound_send = Some({
+        stream_id,
+        query_id: id,
+        sql_before,
+        sql_after,
+        schema_names,
+        schema_types,
+        batches: {},
+        wire_types: [],
+        total_batches: None,
+        buffered_bytes: 0L,
+        error: None,
+      })
+      let encoded = @codec.encode(
+        response(
+          Prepared({ types: [], names: [], chunks: [], more: true, }, id),
+        ),
+      )
+      return { state: Immediate(encoded), }
+    }
     if rewrite_active_connections_sql(sql) is Some(rewritten_sql) {
       let encoded = self.execute_active_connections(
         request.connection,
@@ -1165,7 +1624,7 @@ pub fn Server::start_exchange(
       )
       return { state: Immediate(encoded), }
     }
-    let stream = @backend.open_stream(self.db, sql, cancel=Some(token)) catch {
+    let stream = @backend.open_stream_on(session.conn, sql, cancel=Some(token)) catch {
       error => {
         apply_execution_error_to_session(session, error)
         return {
@@ -1195,6 +1654,7 @@ pub fn Server::start_exchange(
         session.cancel_token = None
         session.query_state = "error"
         self.free_stream(session)
+        self.free_inbound_send(session)
       }
       encode_wire_error(error)
     }

@@ -9,7 +9,7 @@ pub suberror ClientError {
 priv struct ResultCursor {
   query_id : @codec.QueryId
   names : Array[String]
-  types : Array[@codec.Type]
+  mut types : Array[@codec.Type]
   mut contiguous_received : UInt64
   received_sparse : Map[UInt64, Unit]
   mut received_count : UInt64
@@ -128,6 +128,18 @@ pub fn Client::ack(self : Client, id : @codec.QueryId) -> Bytes raise {
 }
 
 ///|
+pub fn Client::send_data(
+  self : Client,
+  data : @codec.SendData,
+  query~ : UInt64? = None,
+) -> Bytes raise {
+  if !self.connected() {
+    raise State("connection required")
+  }
+  self.start(SendData(data), query~)
+}
+
+///|
 pub fn Client::cancel(self : Client) -> Bytes raise {
   guard self.cursor is Some(cursor) else { raise State("no active result") }
   self.start(Cancel(cursor.query_id))
@@ -227,6 +239,9 @@ pub fn Client::receive(
           more: false,
         })
       } else {
+        if cursor.types.is_empty() && !batch.types.is_empty() {
+          cursor.types = batch.types.copy()
+        }
         if batch.index != Some(requested_index) ||
           batch.total is Some(_) ||
           batch.types != cursor.types ||
@@ -261,6 +276,7 @@ pub fn Client::receive(
         })
       }
     }
+    (SendData(_), SendDataResponse(_)) => None
     (Cancel(_), Success) => {
       self.cursor = None
       None

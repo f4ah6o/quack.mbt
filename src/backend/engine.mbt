@@ -8,7 +8,9 @@ pub suberror ExecutionError {
 }
 
 ///|
-fn wire_type(typ : @engine.LogicalType) -> @codec.Type raise ExecutionError {
+pub fn to_wire_type(
+  typ : @engine.LogicalType,
+) -> @codec.Type raise ExecutionError {
   match typ {
     Boolean => Boolean
     TinyInt => TinyInt
@@ -29,21 +31,62 @@ fn wire_type(typ : @engine.LogicalType) -> @codec.Type raise ExecutionError {
     Timestamp => Timestamp
     Interval => Interval
     Null => SqlNull
-    List(inner) => List(wire_type(inner))
+    List(inner) => List(to_wire_type(inner))
     Struct(fields) => {
       if fields.is_empty() {
         raise Unsupported("empty STRUCT type")
       }
       let mapped = []
       for field in fields {
-        mapped.push((field.name, wire_type(field.type_)))
+        mapped.push((field.name, to_wire_type(field.type_)))
       }
       Struct(mapped)
     }
-    Map(key_type, value_type) => Map(wire_type(key_type), wire_type(value_type))
+    Map(key_type, value_type) =>
+      Map(to_wire_type(key_type), to_wire_type(value_type))
     Tuple(_) =>
       raise Unsupported("engine result type Tuple (\{@debug.to_string(typ)})")
     _ => raise Unsupported("engine result type \{@debug.to_string(typ)}")
+  }
+}
+
+///|
+pub fn from_wire_type(
+  typ : @codec.Type,
+) -> @engine.LogicalType raise ExecutionError {
+  match typ {
+    Boolean => Boolean
+    TinyInt => TinyInt
+    SmallInt => SmallInt
+    Integer => Integer
+    BigInt => BigInt
+    UTinyInt => UTinyInt
+    USmallInt => USmallInt
+    UInteger => UInteger
+    UBigInt => UBigInt
+    Float => Float
+    Double => Double
+    Decimal(width, scale) => Decimal(width, scale)
+    Varchar => Varchar
+    Blob => Blob
+    Date => Date
+    Time => Time
+    Timestamp => Timestamp
+    Interval => Interval
+    SqlNull => Null
+    List(inner) => List(from_wire_type(inner))
+    Struct(fields) => {
+      if fields.is_empty() {
+        raise Unsupported("empty STRUCT type")
+      }
+      let mapped : Array[@engine.StructField] = []
+      for field in fields {
+        mapped.push({ name: field.0, type_: from_wire_type(field.1), })
+      }
+      Struct(mapped)
+    }
+    Map(key_type, value_type) =>
+      Map(from_wire_type(key_type), from_wire_type(value_type))
   }
 }
 
@@ -56,7 +99,7 @@ fn charge_cell(remaining : Ref[Int32]) -> Unit raise ExecutionError {
 }
 
 ///|
-fn wire_value(
+pub fn to_wire_value(
   typ : @codec.Type,
   value : @engine.Scalar,
   remaining : Ref[Int32],
@@ -90,7 +133,7 @@ fn wire_value(
     (List(inner), List(items)) => {
       let mapped = []
       for item in items {
-        mapped.push(wire_value(inner, item, remaining))
+        mapped.push(to_wire_value(inner, item, remaining))
       }
       List(mapped)
     }
@@ -98,7 +141,7 @@ fn wire_value(
       fields.length() => {
       let mapped = []
       for i in 0..<fields.length() {
-        mapped.push(wire_value(fields[i].1, row_fields[i].1, remaining))
+        mapped.push(to_wire_value(fields[i].1, row_fields[i].1, remaining))
       }
       Struct(mapped)
     }
@@ -107,17 +150,77 @@ fn wire_value(
       for entry in entries {
         // MAP child row uses 1 struct wrapper slot plus key & value slots.
         charge_cell(remaining)
-        let key = wire_value(key_type, entry.0, remaining)
+        let key = to_wire_value(key_type, entry.0, remaining)
         if key == Null {
           raise Sql("MAP key cannot be NULL")
         }
-        mapped.push((key, wire_value(value_type, entry.1, remaining)))
+        mapped.push((key, to_wire_value(value_type, entry.1, remaining)))
       }
       Map(mapped)
     }
     _ =>
       raise Unsupported(
         "engine value representation for \{@debug.to_string(typ)}",
+      )
+  }
+}
+
+///|
+pub fn from_wire_value(
+  typ : @engine.LogicalType,
+  value : @codec.Value,
+) -> @engine.Scalar raise ExecutionError {
+  match (typ, value) {
+    (_, Null) => Null
+    (Boolean, Boolean(b)) => Bool(b)
+    (TinyInt | SmallInt | Integer | BigInt, Signed(v)) => Int(v)
+    (UTinyInt | USmallInt | UInteger | UBigInt, Unsigned(v)) =>
+      Int(v.reinterpret_as_int64())
+    (Float, Float(f)) => Float(f)
+    (Double, Double(d)) => Double(d)
+    (Decimal(_, scale), Decimal(upper, lower)) => {
+      let unscaled = (@bigint.BigInt::from_int64(upper) << 64) +
+        @bigint.BigInt::from_uint64(lower)
+      Decimal(unscaled, scale)
+    }
+    (Varchar, Text(s)) => String(s)
+    (Blob, Binary(b)) => Blob(b)
+    (Date, Signed(v)) => Date(v.to_int())
+    (Timestamp, Signed(v)) => Timestamp(v)
+    (Time, Signed(v)) => Temporal(kind=TimeMicros, value=v, offset=0)
+    (Interval, Interval(months, days, micros)) =>
+      Interval({ months, days, micros, })
+    (List(inner), List(items)) => {
+      let mapped = []
+      for item in items {
+        mapped.push(from_wire_value(inner, item))
+      }
+      List(mapped)
+    }
+    (Struct(fields), Struct(values)) if fields.length() == values.length() => {
+      let mapped = []
+      for i in 0..<fields.length() {
+        mapped.push(
+          (fields[i].name, from_wire_value(fields[i].type_, values[i])),
+        )
+      }
+      Struct(mapped)
+    }
+    (Map(key_type, value_type), Map(entries)) => {
+      let mapped = []
+      for entry in entries {
+        mapped.push(
+          (
+            from_wire_value(key_type, entry.0),
+            from_wire_value(value_type, entry.1),
+          ),
+        )
+      }
+      Map(mapped)
+    }
+    _ =>
+      raise Unsupported(
+        "wire value representation for \{@debug.to_string(typ)}",
       )
   }
 }
@@ -141,7 +244,7 @@ fn validate_sql_scope(sql : String) -> Unit raise ExecutionError {
 }
 
 ///|
-fn map_engine_error(error : @engine.EngineError) -> ExecutionError {
+pub fn map_engine_error(error : @engine.EngineError) -> ExecutionError {
   match error {
     @engine.Interrupted(message~) => Interrupted(message)
     @engine.NotSupported(feature~, detail~) =>
@@ -151,18 +254,18 @@ fn map_engine_error(error : @engine.EngineError) -> ExecutionError {
 }
 
 ///|
-fn convert_types(
+pub fn convert_types(
   raw : Array[@engine.LogicalType],
 ) -> Array[@codec.Type] raise ExecutionError {
   let types = []
   for typ in raw {
-    types.push(wire_type(typ))
+    types.push(to_wire_type(typ))
   }
   types
 }
 
 ///|
-fn convert_chunk(
+pub fn to_wire_chunk(
   types : Array[@codec.Type],
   chunk : @engine.Chunk,
   remaining : Ref[Int32],
@@ -171,11 +274,33 @@ fn convert_chunk(
   for index, column in chunk.columns {
     let values = []
     for row in 0..<chunk.row_count {
-      values.push(wire_value(types[index], column.value_at(row), remaining))
+      values.push(to_wire_value(types[index], column.value_at(row), remaining))
     }
     columns.push(values)
   }
   { rows: chunk.row_count, columns, }
+}
+
+///|
+pub fn from_wire_chunk(
+  types : Array[@engine.LogicalType],
+  chunk : @codec.Chunk,
+) -> @engine.Chunk raise ExecutionError {
+  if types.length() != chunk.columns.length() {
+    raise Sql("chunk column count does not match schema")
+  }
+  let cols : Array[@engine.Column] = []
+  for i in 0..<types.length() {
+    let scalars : Array[@engine.Scalar] = []
+    for value in chunk.columns[i] {
+      scalars.push(from_wire_value(types[i], value))
+    }
+    cols.push(@engine.Column::nulls(types[i], 0).append(scalars))
+  }
+  match @engine.Chunk::make(types, cols) {
+    Ok(engine_chunk) => engine_chunk
+    Err(msg) => raise Sql(msg)
+  }
 }
 
 ///|
@@ -225,11 +350,50 @@ pub fn ResultStream::next_chunk(
           continue
         }
         let remaining : Ref[Int32] = Ref(524288)
-        return Some(convert_chunk(self.types, chunk, remaining))
+        return Some(to_wire_chunk(self.types, chunk, remaining))
       }
     }
   }
   None
+}
+
+///|
+fn normalize_empty_schema(
+  sql : String,
+  names : Array[String],
+  types : Array[@codec.Type],
+) -> (Array[String], Array[@codec.Type]) {
+  if !names.is_empty() || !types.is_empty() {
+    return (names, types)
+  }
+  match @engine.parse_sql(sql) {
+    Ok(
+      BeginTransaction
+      | CommitTransaction
+      | RollbackTransaction
+      | Set(..)
+      | Reset(..)
+      | Pragma(..),
+    ) => (["Success"], [@codec.Type::Boolean])
+    _ => (["Count"], [@codec.Type::BigInt])
+  }
+}
+
+///|
+pub fn open_stream_on(
+  conn : @engine.Connection,
+  sql : String,
+  cancel~ : @engine.CancelToken? = None,
+) -> ResultStream raise ExecutionError {
+  let inner = match conn.open_query(sql, cancel~) {
+    Ok(stream) => stream
+    Err(error) => raise map_engine_error(error)
+  }
+  errdefer inner.close()
+  let raw_types = convert_types(inner.types())
+  let raw_names = inner.names()
+  let (names, types) = normalize_empty_schema(sql, raw_names, raw_types)
+  { inner, types, names, }
 }
 
 ///|
@@ -244,9 +408,35 @@ pub fn open_stream(
     Err(error) => raise map_engine_error(error)
   }
   errdefer inner.close()
-  let types = convert_types(inner.types())
-  let names = inner.names()
+  let raw_types = convert_types(inner.types())
+  let raw_names = inner.names()
+  let (names, types) = normalize_empty_schema(sql, raw_names, raw_types)
   { inner, types, names, }
+}
+
+///|
+pub fn execute_on(
+  conn : @engine.Connection,
+  sql : String,
+) -> @codec.QueryResult raise ExecutionError {
+  let output = match conn.execute(sql) {
+    Ok(output) => output
+    Err(error) => raise map_engine_error(error)
+  }
+  let raw_types = convert_types(output.types)
+  let (names, types) = normalize_empty_schema(sql, output.names, raw_types)
+  let chunks = []
+  let remaining : Ref[Int32] = Ref(524288)
+  for chunk in output.chunks {
+    if chunk.row_count == 0 {
+      continue
+    }
+    if chunks.length() >= 64 {
+      raise Limit("inline result exceeds cell or chunk budget")
+    }
+    chunks.push(to_wire_chunk(types, chunk, remaining))
+  }
+  { types, names, chunks, more: false, }
 }
 
 ///|
@@ -269,7 +459,7 @@ pub fn execute(
     if chunks.length() >= 64 {
       raise Limit("inline result exceeds cell or chunk budget")
     }
-    chunks.push(convert_chunk(types, chunk, remaining))
+    chunks.push(to_wire_chunk(types, chunk, remaining))
   }
   { types, names: output.names, chunks, more: false, }
 }
@@ -277,4 +467,9 @@ pub fn execute(
 ///|
 pub fn new_database() -> @engine.Database {
   @engine.Database::new()
+}
+
+///|
+pub fn open_connection(db : @engine.Database) -> @engine.Connection {
+  db.connect()
 }

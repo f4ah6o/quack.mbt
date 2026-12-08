@@ -415,6 +415,20 @@ class Fetched:
 
 
 @dataclass
+class SendData:
+    stream_id: str
+    chunks: list[Chunk] = field(default_factory=list)
+    total_batches: int | None = None
+    batch_index: int | None = None
+    types: list[LogicalType] = field(default_factory=list)
+
+
+@dataclass
+class SendDataResponse:
+    accept_budget: int | None = None
+
+
+@dataclass
 class Cancel:
     query_uuid: QueryId
 
@@ -454,6 +468,8 @@ Body = (
     | Prepared
     | Fetch
     | Fetched
+    | SendData
+    | SendDataResponse
     | Cancel
     | Ack
     | Disconnect
@@ -484,6 +500,10 @@ class Message:
             return MSG_FETCH_REQUEST
         if isinstance(b, Fetched):
             return MSG_FETCH_RESPONSE
+        if isinstance(b, SendData):
+            return MSG_SEND_DATA_REQUEST
+        if isinstance(b, SendDataResponse):
+            return MSG_SEND_DATA_RESPONSE
         if isinstance(b, Success):
             return MSG_SUCCESS_RESPONSE
         if isinstance(b, Disconnect):
@@ -1756,6 +1776,28 @@ def encode_message(message: Message) -> bytes:
         if len(w.buf) > MAX_MESSAGE_BYTES:
             raise WireError("message exceeds byte budget")
         return bytes(w.buf)
+    elif isinstance(body, SendData):
+        chunk_count = len(body.chunks)
+        if chunk_count > MAX_CHUNKS:
+            raise WireError(f"too many chunks in send_data: {chunk_count}")
+        w.text_field(1, body.stream_id)
+        if chunk_count > 0:
+            w.index_field(2, chunk_count)
+        if body.total_batches is not None:
+            w.index_field(3, body.total_batches)
+        if body.batch_index is not None:
+            w.index_field(4, body.batch_index)
+        w.end_object()
+        budget = [MAX_CELLS]
+        for ch in body.chunks:
+            if body.types and ch.types != body.types:
+                raise WireError("SEND_DATA chunk schema mismatch")
+            w.chunk(ch, _budget=budget)
+        if len(w.buf) > MAX_MESSAGE_BYTES:
+            raise WireError("message exceeds byte budget")
+        return bytes(w.buf)
+    elif isinstance(body, SendDataResponse):
+        w.index_field(1, UNSET_INDEX if body.accept_budget is None else body.accept_budget)
     elif isinstance(body, Cancel):
         w.query_id(1, body.query_uuid)
     elif isinstance(body, Ack):
@@ -1826,6 +1868,40 @@ def decode_message(data: bytes) -> Message:
                 batch_index=batch_index,
                 types=types,
                 chunks=chunks,
+            ),
+            connection=connection,
+            query=query,
+        )
+
+    if tag == MSG_SEND_DATA_REQUEST:
+        stream_id = r.optional_text(1)
+        chunk_count = r.optional_index(2, 0)
+        raw_total = r.optional_index(3, UNSET_INDEX)
+        raw_index = r.optional_index(4, UNSET_INDEX)
+        total_batches = None if raw_total == UNSET_INDEX else raw_total
+        batch_index = None if raw_index == UNSET_INDEX else raw_index
+        r.end_object()
+        if chunk_count > MAX_CHUNKS:
+            raise WireError(f"too many chunks in send_data: {chunk_count}")
+        chunks = []
+        types = []
+        budget = [MAX_CELLS]
+        for _ in range(chunk_count):
+            chunk = r.chunk(_budget=budget)
+            if not types:
+                types = chunk.types
+            elif types != chunk.types:
+                raise WireError("chunk schema mismatch inside SEND_DATA_REQUEST")
+            chunks.append(chunk)
+        if r.pos != len(data):
+            raise WireError(f"trailing bytes after SEND_DATA_REQUEST: {len(data) - r.pos}")
+        return Message(
+            body=SendData(
+                stream_id=stream_id,
+                chunks=chunks,
+                total_batches=total_batches,
+                batch_index=batch_index,
+                types=types,
             ),
             connection=connection,
             query=query,
@@ -1906,6 +1982,9 @@ def decode_message(data: bytes) -> Message:
         body = Disconnect()
     elif tag == MSG_CANCEL_REQUEST:
         body = Cancel(query_uuid=r.query_id(1))
+    elif tag == MSG_SEND_DATA_RESPONSE:
+        raw_budget = r.optional_index(1, UNSET_INDEX)
+        body = SendDataResponse(accept_budget=None if raw_budget == UNSET_INDEX else raw_budget)
     elif tag == MSG_ACKNOWLEDGEMENT:
         qid = r.query_id(1) if r.peek_field() == 1 else QUERY_ID_ZERO
         body = Ack(query_uuid=qid)
@@ -2183,6 +2262,33 @@ class QuackWireClient:
             Message(
                 connection=self.connection_id,
                 body=Fetch(query_uuid=query_uuid, batch_index=batch_index, ack_index=ack_index),
+            ),
+            timeout=timeout,
+        )
+
+    def send_data(
+        self,
+        stream_id: str,
+        *,
+        chunks: list[Chunk] | None = None,
+        total_batches: int | None = None,
+        batch_index: int | None = None,
+        client_query_id: int | None = None,
+        timeout: float | None = None,
+    ) -> RpcExchange:
+        chunk_list = [] if chunks is None else chunks
+        types = chunk_list[0].types if chunk_list else []
+        return self.exchange(
+            Message(
+                connection=self.connection_id,
+                query=client_query_id,
+                body=SendData(
+                    stream_id=stream_id,
+                    chunks=chunk_list,
+                    total_batches=total_batches,
+                    batch_index=batch_index,
+                    types=types,
+                ),
             ),
             timeout=timeout,
         )
