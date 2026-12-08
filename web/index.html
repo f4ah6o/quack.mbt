@@ -32,7 +32,10 @@
     <section>
       <label for="sql">SQL statement</label>
       <textarea id="sql" spellcheck="false">SELECT 42 AS answer;</textarea>
-      <button id="run" disabled>Run SQL</button>
+      <div class="sql-actions">
+        <button id="run" disabled>Run SQL</button>
+        <button id="cancel" disabled>Cancel</button>
+      </div>
       <div class="result"><table id="result" aria-label="Typed results"></table></div>
     </section>
     <section>

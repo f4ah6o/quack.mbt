@@ -16,6 +16,7 @@ button:disabled { cursor: default; color: #a2ada6; background: #242d27; }
 .workspace { display: grid; grid-template-columns: 1.6fr 1fr; gap: 16px; }
 .workspace section { min-width: 0; border: 1px solid #35453b; border-radius: 8px; padding: 16px; background: #18211c; }
 textarea { margin: 8px 0; box-sizing: border-box; width: 100%; min-height: 140px; resize: vertical; font: 14px/1.6 ui-monospace,monospace; }
+.sql-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .result { max-height: 440px; overflow: auto; }
 table { width: 100%; margin-top: 14px; border-collapse: collapse; text-align: left; }
 th, td { border-bottom: 1px solid #42524a; padding: 7px; white-space: pre-wrap; }

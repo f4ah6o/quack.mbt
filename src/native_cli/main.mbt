@@ -106,6 +106,23 @@ async fn run_query(
 }
 
 ///|
+fn parse_step_delay_ms() -> Int32 {
+  match @env.get_env_var("QUACK_DEBUG_STEP_DELAY_MS") {
+    None | Some("") => 0
+    Some(raw) => {
+      let parsed = @string.parse_int64(raw, radix=10) catch { _ => 0L }
+      if parsed < 0L {
+        0
+      } else if parsed > 2000L {
+        2000
+      } else {
+        parsed.to_int()
+      }
+    }
+  }
+}
+
+///|
 async fn main {
   let args = @env.args()
   let token = @env.get_env_var("QUACK_TOKEN").unwrap_or("")
@@ -115,6 +132,7 @@ async fn main {
       guard address.has_prefix("127.0.0.1:") else {
         fail("serve accepts loopback addresses only")
       }
+      let step_delay_ms = parse_step_delay_ms()
       let dev = @fs.open("/dev/urandom", mode=ReadOnly)
       let seed = {
         defer dev.close()
@@ -127,7 +145,35 @@ async fn main {
       defer server.close()
       @native_http.serve(
         address,
-        bytes => server.exchange(bytes, @async.now()),
+        bytes => {
+          let job = server.start_exchange(bytes, @async.now())
+          defer job.close()
+          let mut reply = b""
+          while true {
+            match job.step(@async.now()) {
+              Done(response_bytes) => {
+                reply = response_bytes
+                break
+              }
+              Yield =>
+                if step_delay_ms <= 0 {
+                  @async.pause()
+                } else {
+                  let mut waited = 0
+                  while waited < step_delay_ms && !job.is_cancelled() {
+                    let slice = if step_delay_ms - waited < 10 {
+                      step_delay_ms - waited
+                    } else {
+                      10
+                    }
+                    @async.sleep(slice)
+                    waited += slice
+                  }
+                }
+            }
+          }
+          reply
+        },
         expire=() => server.expire(@async.now()),
         ready=() => println("Listening on \{address}"),
       )

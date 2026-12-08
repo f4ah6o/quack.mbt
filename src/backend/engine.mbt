@@ -4,6 +4,7 @@ pub suberror ExecutionError {
   Sql(String)
   Unsupported(String)
   Limit(String)
+  Interrupted(String)
 }
 
 ///|
@@ -122,10 +123,7 @@ fn wire_value(
 }
 
 ///|
-pub fn execute(
-  db : @engine.Database,
-  sql : String,
-) -> @codec.QueryResult raise ExecutionError {
+fn validate_sql_scope(sql : String) -> Unit raise ExecutionError {
   match @engine.parse_sql(sql) {
     Ok(Set(..) | Reset(..) | Pragma(..)) =>
       raise Unsupported("session settings require per-connection engine state")
@@ -140,16 +138,128 @@ pub fn execute(
       raise Unsupported("\{feature}: \{detail}")
     Err(error) => raise Sql(error.message())
   }
-  let output = match db.execute(sql) {
-    Ok(output) => output
-    Err(@engine.NotSupported(feature~, detail~)) =>
-      raise Unsupported("\{feature}: \{detail}")
-    Err(error) => raise Sql(error.message())
+}
+
+///|
+fn map_engine_error(error : @engine.EngineError) -> ExecutionError {
+  match error {
+    @engine.Interrupted(message~) => Interrupted(message)
+    @engine.NotSupported(feature~, detail~) =>
+      Unsupported("\{feature}: \{detail}")
+    _ => Sql(error.message())
   }
+}
+
+///|
+fn convert_types(
+  raw : Array[@engine.LogicalType],
+) -> Array[@codec.Type] raise ExecutionError {
   let types = []
-  for typ in output.types {
+  for typ in raw {
     types.push(wire_type(typ))
   }
+  types
+}
+
+///|
+fn convert_chunk(
+  types : Array[@codec.Type],
+  chunk : @engine.Chunk,
+  remaining : Ref[Int32],
+) -> @codec.Chunk raise ExecutionError {
+  let columns = []
+  for index, column in chunk.columns {
+    let values = []
+    for row in 0..<chunk.row_count {
+      values.push(wire_value(types[index], column.value_at(row), remaining))
+    }
+    columns.push(values)
+  }
+  { rows: chunk.row_count, columns, }
+}
+
+///|
+pub struct ResultStream {
+  priv inner : @engine.QueryStream
+  priv types : Array[@codec.Type]
+  priv names : Array[String]
+}
+
+///|
+pub fn ResultStream::names(self : ResultStream) -> Array[String] {
+  self.names.copy()
+}
+
+///|
+pub fn ResultStream::types(self : ResultStream) -> Array[@codec.Type] {
+  self.types.copy()
+}
+
+///|
+pub fn ResultStream::cancel(self : ResultStream) -> Unit {
+  self.inner.cancel()
+}
+
+///|
+pub fn ResultStream::close(self : ResultStream) -> Unit {
+  self.inner.close()
+}
+
+///|
+pub fn ResultStream::is_finished(self : ResultStream) -> Bool {
+  self.inner.is_finished()
+}
+
+///|
+pub fn ResultStream::next_chunk(
+  self : ResultStream,
+) -> @codec.Chunk? raise ExecutionError {
+  while true {
+    let maybe_chunk = self.inner.next_chunk() catch {
+      error => raise map_engine_error(error)
+    }
+    match maybe_chunk {
+      None => return None
+      Some(chunk) => {
+        if chunk.row_count == 0 {
+          continue
+        }
+        let remaining : Ref[Int32] = Ref(524288)
+        return Some(convert_chunk(self.types, chunk, remaining))
+      }
+    }
+  }
+  None
+}
+
+///|
+pub fn open_stream(
+  db : @engine.Database,
+  sql : String,
+  cancel~ : @engine.CancelToken? = None,
+) -> ResultStream raise ExecutionError {
+  validate_sql_scope(sql)
+  let inner = match db.open_query(sql, cancel~) {
+    Ok(stream) => stream
+    Err(error) => raise map_engine_error(error)
+  }
+  errdefer inner.close()
+  let types = convert_types(inner.types())
+  let names = inner.names()
+  { inner, types, names, }
+}
+
+///|
+pub fn execute(
+  db : @engine.Database,
+  sql : String,
+) -> @codec.QueryResult raise ExecutionError {
+  validate_sql_scope(sql)
+  let output = match db.execute(sql) {
+    Ok(output) => output
+    Err(error) => raise map_engine_error(error)
+  }
+  let types = convert_types(output.types)
   let chunks = []
   let remaining : Ref[Int32] = Ref(524288)
   for chunk in output.chunks {
@@ -159,15 +269,7 @@ pub fn execute(
     if chunks.length() >= 64 {
       raise Limit("inline result exceeds cell or chunk budget")
     }
-    let columns = []
-    for index, column in chunk.columns {
-      let values = []
-      for row in 0..<chunk.row_count {
-        values.push(wire_value(types[index], column.value_at(row), remaining))
-      }
-      columns.push(values)
-    }
-    chunks.push(@codec.Chunk::{ rows: chunk.row_count, columns, })
+    chunks.push(convert_chunk(types, chunk, remaining))
   }
   { types, names: output.names, chunks, more: false, }
 }

@@ -818,3 +818,648 @@ test "SEQUENCE_VECTOR and DICTIONARY_VECTOR SQL execution and deferred FETCH ove
   assert_false(term.more)
   ignore(@transport.exchange_memory(c, s, c.disconnect(), 7L))
 }
+
+///|
+test "steppable PREPARE interrupted mid-execution by matching and wildcard CANCEL" {
+  let c = @client.Client::new()
+  let s = @server.Server::new("secret", () => "local-session")
+  ignore(@transport.exchange_memory(c, s, c.connect("secret"), 0L))
+
+  let req1 = c.query(
+    "SELECT i FROM range(20000) AS t(i)",
+    inline_rows=Some(10000UL),
+  )
+  let job1 = s.start_exchange(req1, 1L)
+  assert_true(job1.step(2L) is @server.Yield)
+  assert_false(job1.is_cancelled())
+
+  // Wrong-UUID CANCEL leaves the active steppable PREPARE untouched.
+  let wrong_cancel = raw_exchange(
+    s,
+    "local-session",
+    Cancel({ upper: 0L, lower: 999UL, }),
+    3L,
+  )
+  assert_true(
+    wrong_cancel
+    is @codec.Error(
+      {
+        kind: "Invalid Input",
+        message: "Attempted to cancel a different query",
+        ..
+      },
+    ),
+  )
+  assert_false(job1.is_cancelled())
+  assert_eq(s.stats().cancelled_queries, 0L)
+  assert_true(job1.step(4L) is @server.Yield)
+
+  // Out-of-band matching CANCEL interrupts the in-flight PREPARE without mutating client.pending.
+  let cancel_bytes = c.encode_cancel_active()
+  @debug.assert_eq(
+    @codec.decode(s.exchange(cancel_bytes, 5L)).body,
+    @codec.Success,
+  )
+  assert_true(job1.is_cancelled())
+  assert_eq(s.stats().cancelled_queries, 1L)
+
+  guard job1.step(6L) is @server.Done(err_bytes) else {
+    fail("expected Done(INTERRUPT) after matching CANCEL")
+  }
+  // Subsequent step() calls are idempotent.
+  guard job1.step(7L) is @server.Done(err_bytes_repeat) else {
+    fail("expected idempotent Done after cancellation")
+  }
+  assert_eq(err_bytes_repeat, err_bytes)
+
+  let res1 = Ok(c.receive(err_bytes)) catch { e => Err(e) }
+  guard res1 is Err(@client.Remote(err1)) else {
+    fail("expected Remote(INTERRUPT) for cancelled PREPARE")
+  }
+  assert_eq(err1.kind, "INTERRUPT")
+  assert_true(c.connected())
+  assert_eq(s.stats().buffered_bytes, 0)
+  assert_eq(s.stats().active_streams, 0)
+
+  let ok1 = @transport.exchange_memory(c, s, c.query("SELECT 43"), 8L).unwrap()
+  @debug.assert_eq(ok1.chunks[0].columns, [[@codec.Signed(43L)]])
+
+  // Wildcard CANCEL({0,0}) also interrupts steppable PREPARE mid-execution.
+  let req2 = c.query(
+    "SELECT i FROM range(20000) AS t(i)",
+    inline_rows=Some(10000UL),
+  )
+  let job2 = s.start_exchange(req2, 10L)
+  assert_true(job2.step(11L) is @server.Yield)
+  @debug.assert_eq(
+    raw_exchange(s, "local-session", Cancel({ upper: 0L, lower: 0UL, }), 12L),
+    @codec.Success,
+  )
+  assert_true(job2.is_cancelled())
+  assert_eq(s.stats().cancelled_queries, 2L)
+  guard job2.step(13L) is @server.Done(err2_bytes) else {
+    fail("expected Done(INTERRUPT) after wildcard CANCEL")
+  }
+  let res2 = Ok(c.receive(err2_bytes)) catch { e => Err(e) }
+  guard res2 is Err(@client.Remote(err2)) else {
+    fail("expected Remote(INTERRUPT) after wildcard CANCEL")
+  }
+  assert_eq(err2.kind, "INTERRUPT")
+  assert_eq(s.stats().buffered_bytes, 0)
+
+  let ok2 = @transport.exchange_memory(c, s, c.query("SELECT 44"), 14L).unwrap()
+  @debug.assert_eq(ok2.chunks[0].columns, [[@codec.Signed(44L)]])
+}
+
+///|
+test "bounded large stream drains range(150000) with peak_retained_batches <= 2" {
+  let c = @client.Client::new()
+  let s = @server.Server::new("secret", () => "local-session")
+  ignore(@transport.exchange_memory(c, s, c.connect("secret"), 0L))
+
+  let initial = @transport.exchange_memory(
+    c,
+    s,
+    c.query("SELECT i FROM range(150000) AS t(i)", inline_rows=Some(0UL)),
+    1L,
+  ).unwrap()
+  assert_true(initial.more)
+  assert_true(initial.chunks.is_empty())
+
+  let mut next_expected = 0L
+  let mut batches = 0
+  let mut more = initial.more
+  let mut now = 2L
+  while more {
+    let batch = @transport.exchange_memory(c, s, c.fetch(), now).unwrap()
+    now += 1L
+    if !batch.chunks.is_empty() {
+      batches += 1
+      for chunk in batch.chunks {
+        for value in chunk.columns[0] {
+          @debug.assert_eq(value, @codec.Signed(next_expected))
+          next_expected += 1L
+        }
+      }
+    }
+    more = batch.more
+  }
+  assert_eq(batches, 74)
+  assert_eq(next_expected, 150000L)
+  assert_true(s.stats().peak_retained_batches <= 2)
+  assert_eq(s.stats().retained_batches, 0)
+  assert_eq(s.stats().buffered_bytes, 0)
+
+  ignore(
+    @transport.exchange_memory(c, s, c.ack({ upper: 0L, lower: 1UL, }), now),
+  )
+  assert_eq(s.stats().active_streams, 0)
+  assert_eq(s.stats().buffered_bytes, 0)
+}
+
+///|
+test "backpressure limits and recovery across batch, stream byte, and server byte limits" {
+  // 1. max_retained_batches = 3 backpressure and recovery with ack=3.
+  let limits_batches : @server.ServerLimits = {
+    ..@server.ServerLimits::default(),
+    max_retained_batches: 3,
+  }
+  let c = @client.Client::new()
+  let s = @server.Server::new(
+    "secret",
+    () => "local-session",
+    limits=limits_batches,
+  )
+  ignore(@transport.exchange_memory(c, s, c.connect("secret"), 0L))
+  let init = @transport.exchange_memory(
+    c,
+    s,
+    c.query("SELECT i FROM range(10000) AS t(i)", inline_rows=Some(0UL)),
+    1L,
+  ).unwrap()
+  assert_true(init.more)
+
+  let b1 = @transport.exchange_memory(c, s, c.fetch_batch(1UL, 0UL), 2L).unwrap()
+  assert_int_range(b1.chunks, 0L, 2048L)
+  let b2 = @transport.exchange_memory(c, s, c.fetch_batch(2UL, 0UL), 3L).unwrap()
+  assert_int_range(b2.chunks, 2048L, 4096L)
+  let b3 = @transport.exchange_memory(c, s, c.fetch_batch(3UL, 0UL), 4L).unwrap()
+  assert_int_range(b3.chunks, 4096L, 6144L)
+  assert_eq(s.stats().retained_batches, 3)
+
+  let bp = Ok(@transport.exchange_memory(c, s, c.fetch_batch(4UL, 0UL), 5L)) catch {
+    e => Err(e)
+  }
+  guard bp is Err(@client.Remote(bp_err)) else {
+    fail("expected Out of Memory backpressure error on batch 4")
+  }
+  assert_eq(bp_err.kind, "Out of Memory")
+  assert_eq(s.stats().backpressure_rejections, 1L)
+  assert_eq(s.stats().active_streams, 1)
+
+  // Acknowledge 1..3 while fetching batch 4 and drain to completion.
+  let b4 = @transport.exchange_memory(c, s, c.fetch_batch(4UL, 3UL), 6L).unwrap()
+  assert_int_range(b4.chunks, 6144L, 8192L)
+  let b5 = @transport.exchange_memory(c, s, c.fetch(), 7L).unwrap()
+  assert_int_range(b5.chunks, 8192L, 10000L)
+  let term = @transport.exchange_memory(c, s, c.fetch(), 8L).unwrap()
+  assert_false(term.more)
+  assert_eq(s.stats().buffered_bytes, 0)
+  assert_eq(s.stats().retained_batches, 0)
+
+  // 2. max_stream_buffered_bytes backpressure and recovery.
+  let limits_stream_bytes : @server.ServerLimits = {
+    ..@server.ServerLimits::default(),
+    max_stream_buffered_bytes: 1024,
+  }
+  let cs = @client.Client::new()
+  let ss = @server.Server::new(
+    "secret",
+    () => "local-session",
+    limits=limits_stream_bytes,
+  )
+  ignore(@transport.exchange_memory(cs, ss, cs.connect("secret"), 0L))
+  ignore(
+    @transport.exchange_memory(
+      cs,
+      ss,
+      cs.query("SELECT i FROM range(4100) AS t(i)", inline_rows=Some(0UL)),
+      1L,
+    ),
+  )
+  ignore(
+    @transport.exchange_memory(cs, ss, cs.fetch_batch(1UL, 0UL), 2L).unwrap(),
+  )
+  let sbp = Ok(@transport.exchange_memory(cs, ss, cs.fetch_batch(2UL, 0UL), 3L)) catch {
+    e => Err(e)
+  }
+  guard sbp is Err(@client.Remote(sbp_err)) else {
+    fail("expected stream byte limit backpressure error")
+  }
+  assert_eq(sbp_err.kind, "Out of Memory")
+  assert_eq(ss.stats().backpressure_rejections, 1L)
+  let sb2 = @transport.exchange_memory(cs, ss, cs.fetch_batch(2UL, 1UL), 4L).unwrap()
+  assert_int_range(sb2.chunks, 2048L, 4096L)
+
+  // 3. max_server_buffered_bytes across two concurrent sessions.
+  let next_id = Ref(0)
+  let limits_server_bytes : @server.ServerLimits = {
+    ..@server.ServerLimits::default(),
+    max_server_buffered_bytes: 20000,
+  }
+  let sm = @server.Server::new(
+    "secret",
+    () => {
+      next_id.val += 1
+      "conn-\{next_id.val}"
+    },
+    limits=limits_server_bytes,
+  )
+  let c1 = @client.Client::new()
+  let c2 = @client.Client::new()
+  ignore(@transport.exchange_memory(c1, sm, c1.connect("secret"), 0L))
+  ignore(@transport.exchange_memory(c2, sm, c2.connect("secret"), 1L))
+  ignore(
+    @transport.exchange_memory(
+      c1,
+      sm,
+      c1.query("SELECT i FROM range(4100) AS t(i)", inline_rows=Some(0UL)),
+      2L,
+    ),
+  )
+  ignore(
+    @transport.exchange_memory(
+      c2,
+      sm,
+      c2.query("SELECT i FROM range(4100) AS t(i)", inline_rows=Some(0UL)),
+      3L,
+    ),
+  )
+  let mbp = Ok(@transport.exchange_memory(c2, sm, c2.fetch_batch(2UL, 0UL), 4L)) catch {
+    e => Err(e)
+  }
+  guard mbp is Err(@client.Remote(mbp_err)) else {
+    fail("expected server byte limit backpressure error")
+  }
+  assert_eq(mbp_err.kind, "Out of Memory")
+  assert_eq(sm.stats().backpressure_rejections, 1L)
+  // Free c1's retained batch and recover c2.
+  ignore(
+    @transport.exchange_memory(c1, sm, c1.ack({ upper: 0L, lower: 1UL, }), 5L),
+  )
+  let c2_b2 = @transport.exchange_memory(c2, sm, c2.fetch_batch(2UL, 1UL), 6L).unwrap()
+  assert_int_range(c2_b2.chunks, 2048L, 4096L)
+}
+
+///|
+test "ACK(15) frees retained batches and rejects mismatched QueryId" {
+  let c = @client.Client::new()
+  let s = @server.Server::new("secret", () => "local-session")
+  ignore(@transport.exchange_memory(c, s, c.connect("secret"), 0L))
+  ignore(
+    @transport.exchange_memory(
+      c,
+      s,
+      c.query("SELECT i FROM range(4100) AS t(i)", inline_rows=Some(0UL)),
+      1L,
+    ),
+  )
+  assert_eq(s.stats().active_streams, 1)
+  assert_eq(s.stats().retained_batches, 1)
+  assert_true(s.stats().buffered_bytes > 0)
+
+  let mismatch = Ok(
+    @transport.exchange_memory(c, s, c.ack({ upper: 0L, lower: 999UL, }), 2L),
+  ) catch {
+    e => Err(e)
+  }
+  guard mismatch is Err(@client.Remote(err)) else {
+    fail("expected Invalid Input on mismatched ACK")
+  }
+  assert_eq(err.kind, "Invalid Input")
+  assert_eq(s.stats().active_streams, 1)
+  assert_eq(s.stats().retained_batches, 1)
+  assert_true(s.stats().buffered_bytes > 0)
+
+  assert_true(
+    @transport.exchange_memory(c, s, c.ack({ upper: 0L, lower: 1UL, }), 3L)
+    is None,
+  )
+  assert_eq(s.stats().active_streams, 0)
+  assert_eq(s.stats().retained_batches, 0)
+  assert_eq(s.stats().buffered_bytes, 0)
+
+  let closed = Ok(@transport.exchange_memory(c, s, c.fetch(), 4L)) catch {
+    e => Err(e)
+  }
+  guard closed is Err(@client.Remote(closed_err)) else {
+    fail("expected Remote error after ACK freed stream")
+  }
+  assert_eq(closed_err.kind, "Invalid Input")
+  assert_eq(closed_err.message, "Result has been closed")
+}
+
+///|
+test "idle stream TTL expiry returns INTERRUPT on FETCH and frees buffered_bytes" {
+  let limits : @server.ServerLimits = {
+    ..@server.ServerLimits::default(),
+    result_ttl_ms: 500L,
+  }
+  let c = @client.Client::new()
+  let s = @server.Server::new("secret", () => "local-session", limits~)
+  ignore(
+    @transport.exchange_memory(c, s, c.connect("secret", heartbeat=60UL), 0L),
+  )
+  ignore(
+    @transport.exchange_memory(
+      c,
+      s,
+      c.query("SELECT i FROM range(4100) AS t(i)", inline_rows=Some(0UL)),
+      10L,
+    ),
+  )
+  assert_eq(s.stats().active_streams, 1)
+  assert_true(s.stats().buffered_bytes > 0)
+
+  // Heartbeat extends the session lease without extending the idle stream TTL.
+  ignore(@transport.exchange_memory(c, s, c.heartbeat(), 400L))
+  assert_eq(s.stats().active_streams, 1)
+
+  let expired_fetch = Ok(@transport.exchange_memory(c, s, c.fetch(), 510L)) catch {
+    e => Err(e)
+  }
+  guard expired_fetch is Err(@client.Remote(err)) else {
+    fail("expected INTERRUPT when fetching an expired idle stream")
+  }
+  assert_eq(err.kind, "INTERRUPT")
+  assert_eq(s.stats().expired_streams, 1L)
+  assert_eq(s.stats().active_streams, 0)
+  assert_eq(s.stats().retained_batches, 0)
+  assert_eq(s.stats().buffered_bytes, 0)
+
+  let ok = @transport.exchange_memory(c, s, c.query("SELECT 7"), 511L).unwrap()
+  @debug.assert_eq(ok.chunks[0].columns, [[@codec.Signed(7L)]])
+}
+
+///|
+test "session lease expiry, stale rejection, reconnect, DISCONNECT mid-PREPARE, and Server::close" {
+  let next_id = Ref(0)
+  let c = @client.Client::new()
+  let s = @server.Server::new("secret", () => {
+    next_id.val += 1
+    "sess-\{next_id.val}"
+  })
+  ignore(
+    @transport.exchange_memory(c, s, c.connect("secret", heartbeat=1UL), 0L),
+  )
+  ignore(
+    @transport.exchange_memory(
+      c,
+      s,
+      c.query("SELECT i FROM range(4100) AS t(i)", inline_rows=Some(0UL)),
+      10L,
+    ),
+  )
+  assert_eq(s.stats().active_sessions, 1)
+  assert_eq(s.stats().active_streams, 1)
+  assert_true(s.stats().buffered_bytes > 0)
+
+  s.expire(1010L)
+  assert_eq(s.stats().expired_sessions, 1L)
+  assert_eq(s.stats().active_sessions, 0)
+  assert_eq(s.stats().active_streams, 0)
+  assert_eq(s.stats().buffered_bytes, 0)
+
+  let stale = Ok(@transport.exchange_memory(c, s, c.fetch(), 1011L)) catch {
+    e => Err(e)
+  }
+  guard stale is Err(@client.Remote(stale_err)) else {
+    fail("expected Remote error for expired session")
+  }
+  assert_eq(stale_err.kind, "Invalid Input")
+  assert_eq(stale_err.message, "Invalid connection id")
+
+  // Reconnect and disconnect mid-steppable PREPARE.
+  c.reset()
+  ignore(
+    @transport.exchange_memory(c, s, c.connect("secret", heartbeat=60UL), 2000L),
+  )
+  assert_eq(s.stats().active_sessions, 1)
+
+  let req = c.query(
+    "SELECT i FROM range(20000) AS t(i)",
+    inline_rows=Some(10000UL),
+  )
+  let job = s.start_exchange(req, 2001L)
+  assert_true(job.step(2002L) is @server.Yield)
+  assert_false(job.is_cancelled())
+
+  @debug.assert_eq(raw_exchange(s, "sess-2", Disconnect, 2003L), @codec.Success)
+  assert_eq(s.session_count(), 0)
+  assert_true(job.is_cancelled())
+
+  guard job.step(2004L) is @server.Done(err_bytes) else {
+    fail("expected Done(INTERRUPT) when disconnected mid-PREPARE")
+  }
+  assert_true(
+    @codec.decode(err_bytes).body is @codec.Error({ kind: "INTERRUPT", .. }),
+  )
+  assert_eq(s.stats().buffered_bytes, 0)
+  assert_eq(s.stats().active_streams, 0)
+
+  // Server::close() cleans up active sessions and buffered_bytes.
+  c.reset()
+  ignore(@transport.exchange_memory(c, s, c.connect("secret"), 3000L))
+  ignore(
+    @transport.exchange_memory(
+      c,
+      s,
+      c.query("SELECT i FROM range(4100) AS t(i)", inline_rows=Some(0UL)),
+      3001L,
+    ),
+  )
+  assert_true(s.stats().buffered_bytes > 0)
+  s.close()
+  assert_eq(s.stats().active_sessions, 0)
+  assert_eq(s.stats().active_streams, 0)
+  assert_eq(s.stats().retained_batches, 0)
+  assert_eq(s.stats().buffered_bytes, 0)
+}
+
+///|
+test "quack_active_connections() visibility during steppable PREPARE and cross-connection cancel" {
+  let next_id = Ref(0)
+  let s = @server.Server::new("secret", () => {
+    next_id.val += 1
+    "conn-\{next_id.val}"
+  })
+  let c1 = @client.Client::new()
+  let c2 = @client.Client::new()
+  ignore(@transport.exchange_memory(c1, s, c1.connect("secret"), 0L))
+  ignore(@transport.exchange_memory(c2, s, c2.connect("secret"), 1L))
+
+  let slow_sql = "SELECT i FROM range(20000) AS t(i) WHERE i >= 0"
+  let req1 = c1.query(slow_sql, inline_rows=Some(10000UL))
+  let job1 = s.start_exchange(req1, 100L)
+  assert_true(job1.step(101L) is @server.Yield)
+
+  let poll_sql = "SELECT connection_id, query, state, cached_rows FROM quack_active_connections() WHERE state = 'active' AND query LIKE '%range(20000)%' AND query NOT LIKE '%quack_active_connections%'"
+  let observed = @transport.exchange_memory(c2, s, c2.query(poll_sql), 102L).unwrap()
+  @debug.assert_eq(observed.names, [
+    "connection_id", "query", "state", "cached_rows",
+  ])
+  @debug.assert_eq(observed.chunks[0].columns, [
+    [@codec.Text("conn-1")],
+    [@codec.Text(slow_sql)],
+    [@codec.Text("active")],
+    [@codec.Signed(0L)],
+  ])
+
+  // Case-insensitive table function spelling also works.
+  let upper = @transport.exchange_memory(
+    c2,
+    s,
+    c2.query(
+      "SELECT COUNT(*) AS cnt FROM QUACK_ACTIVE_CONNECTIONS() WHERE state = 'active' AND query NOT LIKE '%QUACK_ACTIVE_CONNECTIONS%'",
+    ),
+    103L,
+  ).unwrap()
+  @debug.assert_eq(upper.chunks[0].columns, [[@codec.Signed(1L)]])
+
+  // c2 cancels c1's active query targeting observed connection_id.
+  @debug.assert_eq(
+    raw_exchange(s, "conn-1", Cancel({ upper: 0L, lower: 1UL, }), 104L),
+    @codec.Success,
+  )
+  assert_true(job1.is_cancelled())
+  guard job1.step(105L) is @server.Done(err_bytes) else {
+    fail("expected Done(INTERRUPT) after cross-connection CANCEL")
+  }
+  let res1 = Ok(c1.receive(err_bytes)) catch { e => Err(e) }
+  guard res1 is Err(@client.Remote(err1)) else {
+    fail("expected Remote(INTERRUPT) on cancelled c1")
+  }
+  assert_eq(err1.kind, "INTERRUPT")
+
+  // Follow-up query on c1 succeeds and state flips to finished.
+  let followup = @transport.exchange_memory(c1, s, c1.query("SELECT 55"), 106L).unwrap()
+  @debug.assert_eq(followup.chunks[0].columns, [[@codec.Signed(55L)]])
+  let after = @transport.exchange_memory(
+    c2,
+    s,
+    c2.query(
+      "SELECT state FROM quack_active_connections() WHERE connection_id = 'conn-1'",
+    ),
+    107L,
+  ).unwrap()
+  @debug.assert_eq(after.chunks[0].columns, [[@codec.Text("finished")]])
+}
+
+///|
+test "large string buffer accounting never underflows, attach_stream enforces server limit, dollar quotes stay intact, and ExchangeJob::close cleans up" {
+  // 1. Reproduce Int32 overflow / underflow with multi-GiB estimated chunks across two sessions.
+  let next_id = Ref(0)
+  let big_limits : @server.ServerLimits = {
+    ..@server.ServerLimits::default(),
+    max_server_buffered_bytes: 2147483647,
+  }
+  let s_big = @server.Server::new(
+    "secret",
+    () => {
+      next_id.val += 1
+      "big-\{next_id.val}"
+    },
+    limits=big_limits,
+  )
+  let b1 = @client.Client::new()
+  let b2 = @client.Client::new()
+  ignore(@transport.exchange_memory(b1, s_big, b1.connect("secret"), 0L))
+  ignore(@transport.exchange_memory(b2, s_big, b2.connect("secret"), 1L))
+  let big_sql = "WITH c AS (SELECT repeat('a', 600000) AS s) SELECT c.s, t.i FROM c, range(2048) AS t(i)"
+  let r1 = @transport.exchange_memory(
+    b1,
+    s_big,
+    b1.query(big_sql, inline_rows=Some(0UL)),
+    2L,
+  ).unwrap()
+  assert_true(r1.more)
+  assert_true(s_big.stats().buffered_bytes > 0)
+  let r2 = Ok(
+    @transport.exchange_memory(
+      b2,
+      s_big,
+      b2.query(big_sql, inline_rows=Some(0UL)),
+      3L,
+    ),
+  ) catch {
+    e => Err(e)
+  }
+  guard r2 is Err(@client.Remote(r2_err)) else {
+    fail(
+      "expected second huge stream to be refused once server buffer >= limit",
+    )
+  }
+  assert_eq(r2_err.kind, "Out of Memory")
+  assert_eq(s_big.stats().backpressure_rejections, 1L)
+  assert_true(s_big.stats().buffered_bytes > 0)
+  ignore(@transport.exchange_memory(b1, s_big, b1.disconnect(), 4L))
+  ignore(@transport.exchange_memory(b2, s_big, b2.disconnect(), 5L))
+  assert_eq(s_big.stats().active_sessions, 0)
+  assert_eq(s_big.stats().active_streams, 0)
+  assert_eq(s_big.stats().retained_batches, 0)
+  assert_eq(s_big.stats().buffered_bytes, 0)
+
+  // 2. Normal-limit server rejects new stream attachment on PREPARE(inline_rows=0) once >= limit.
+  let cap_id = Ref(0)
+  let cap_server = @server.Server::new(
+    "secret",
+    () => {
+      cap_id.val += 1
+      "cap-\{cap_id.val}"
+    },
+    limits={
+      ..@server.ServerLimits::default(),
+      max_server_buffered_bytes: 16000,
+    },
+  )
+  let p1 = @client.Client::new()
+  let p2 = @client.Client::new()
+  ignore(@transport.exchange_memory(p1, cap_server, p1.connect("secret"), 0L))
+  ignore(@transport.exchange_memory(p2, cap_server, p2.connect("secret"), 1L))
+  ignore(
+    @transport.exchange_memory(
+      p1,
+      cap_server,
+      p1.query("SELECT i FROM range(4100) AS t(i)", inline_rows=Some(0UL)),
+      2L,
+    ),
+  )
+  let p2_res = Ok(
+    @transport.exchange_memory(
+      p2,
+      cap_server,
+      p2.query("SELECT i FROM range(4100) AS t(i)", inline_rows=Some(0UL)),
+      3L,
+    ),
+  ) catch {
+    e => Err(e)
+  }
+  guard p2_res is Err(@client.Remote(p2_err)) else {
+    fail("expected PREPARE attach backpressure refusal on saturated server")
+  }
+  assert_eq(p2_err.kind, "Out of Memory")
+
+  // 3. Dollar-quoted string containing quack_active_connections() is returned verbatim.
+  let dq = @transport.exchange_memory(
+    p2,
+    cap_server,
+    p2.query(
+      "SELECT $tag$quack_active_connections()$tag$ AS lit, $$quack_active_connections()$$ AS lit2",
+    ),
+    4L,
+  ).unwrap()
+  @debug.assert_eq(dq.chunks[0].columns, [
+    [@codec.Text("quack_active_connections()")],
+    [@codec.Text("quack_active_connections()")],
+  ])
+
+  // 4. ExchangeJob::close() aborts an in-flight stepped PREPARE and updates session state.
+  let req = p2.query(
+    "SELECT i FROM range(20000) AS t(i)",
+    inline_rows=Some(10000UL),
+  )
+  let job = cap_server.start_exchange(req, 5L)
+  assert_true(job.step(6L) is @server.Yield)
+  job.close()
+  assert_true(job.is_cancelled())
+  ignore(@transport.exchange_memory(p1, cap_server, p1.cancel(), 7L))
+  let st = @transport.exchange_memory(
+    p1,
+    cap_server,
+    p1.query(
+      "SELECT state FROM quack_active_connections() WHERE connection_id = 'cap-2'",
+    ),
+    8L,
+  ).unwrap()
+  @debug.assert_eq(st.chunks[0].columns, [[@codec.Text("cancelled")]])
+}

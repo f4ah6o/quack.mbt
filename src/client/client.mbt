@@ -134,6 +134,22 @@ pub fn Client::cancel(self : Client) -> Bytes raise {
 }
 
 ///|
+pub fn Client::encode_cancel_active(self : Client) -> Bytes raise {
+  if !self.connected() {
+    raise State("connection required")
+  }
+  let id : @codec.QueryId = match self.pending {
+    Some(Prepare(_, id, _)) | Some(Fetch(id, _, _)) => id
+    _ =>
+      match self.cursor {
+        Some(cursor) => cursor.query_id
+        None => { upper: 0L, lower: 0UL, }
+      }
+  }
+  @codec.encode({ connection: self.connection, query: None, body: Cancel(id), })
+}
+
+///|
 pub fn Client::heartbeat(self : Client) -> Bytes raise {
   if !self.connected() {
     raise State("connection required")
@@ -166,7 +182,7 @@ pub fn Client::receive(
     if error.invalidates || pending is Disconnect {
       self.reset()
     }
-    if pending is Fetch(_, _, _) {
+    if pending is Fetch(_, _, _) && error.kind != "Out of Memory" {
       self.cursor = None
     }
     raise Remote(error)

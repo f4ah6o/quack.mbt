@@ -1218,6 +1218,77 @@ def scenario_wire_to_duckdb_w2(duckdb_cli: str, out_dir: Path) -> dict[str, Any]
         return details
 
 
+def _run_wire_w3(
+    port: int,
+    *,
+    slow_sql: str,
+    poll_sql: str,
+    inline_rows: int | None = None,
+) -> dict[str, Any]:
+    conn1 = qw.QuackWireClient("127.0.0.1", port, timeout=15.0)
+    conn2 = qw.QuackWireClient("127.0.0.1", port, timeout=15.0)
+    assert isinstance(conn1.connect(TOKEN).response.body, qw.Connected)
+    assert isinstance(conn2.connect(TOKEN).response.body, qw.Connected)
+
+    u1 = conn1.next_uuid()
+    bg_result: dict[str, Any] = {}
+
+    def run_slow() -> None:
+        t0 = time.monotonic()
+        try:
+            bg_result["exchange"] = conn1.prepare(
+                slow_sql, query_uuid=u1, inline_rows=inline_rows, timeout=15.0
+            )
+        except Exception as exc:  # noqa: BLE001
+            bg_result["error"] = repr(exc)
+        bg_result["elapsed_s"] = time.monotonic() - t0
+
+    worker = threading.Thread(target=run_slow, daemon=True)
+    worker.start()
+
+    deadline = time.monotonic() + 5.0
+    observed_conn_id: str | None = None
+    polls = 0
+    while time.monotonic() < deadline:
+        polls += 1
+        ex = conn2.prepare(poll_sql)
+        assert isinstance(ex.response.body, qw.Prepared), ex.response.body
+        if ex.response.body.chunks and ex.response.body.chunks[0].rows > 0:
+            observed_conn_id = ex.response.body.chunks[0].columns[0][0]
+            break
+        if not worker.is_alive():
+            break
+        time.sleep(0.05)
+
+    assert observed_conn_id == conn1.connection_id, (
+        f"slow query not observed active within 5s (observed={observed_conn_id!r}, expected={conn1.connection_id!r}, bg={bg_result!r})"
+    )
+
+    cancel_ex = conn2.cancel(u1, target_connection_id=observed_conn_id)
+    assert isinstance(cancel_ex.response.body, qw.Success), cancel_ex.response.body
+
+    worker.join(timeout=5.0)
+    assert not worker.is_alive(), "background PREPARE did not terminate after CANCEL"
+    assert "error" not in bg_result, bg_result["error"]
+    elapsed_s = bg_result["elapsed_s"]
+    assert elapsed_s < 5.0, f"PREPARE took {elapsed_s:.3f}s (>= 5s)"
+    slow_resp = bg_result["exchange"].response.body
+    assert isinstance(slow_resp, qw.RemoteError), f"expected ERROR(100), got {slow_resp!r}"
+    assert "interrupt" in slow_resp.kind.lower() or "interrupt" in slow_resp.message.lower(), slow_resp
+
+    reuse = conn1.prepare("SELECT 43 AS answer")
+    assert isinstance(reuse.response.body, qw.Prepared)
+    assert reuse.response.body.types == [qw.TYPE_INTEGER]
+    assert reuse.response.body.chunks[0].columns == [[43]]
+
+    assert isinstance(conn2.disconnect().response.body, qw.Success)
+    assert isinstance(conn1.disconnect().response.body, qw.Success)
+    return {
+        "poll_attempts": polls,
+        "cancelled_elapsed_s": round(elapsed_s, 4),
+    }
+
+
 def scenario_wire_to_duckdb_w3(duckdb_cli: str, out_dir: Path) -> dict[str, Any]:
     slow_sql = "SELECT CAST(42 AS INTEGER) AS v FROM (SELECT sleep_ms(10000) AS s) WHERE s IS NULL OR s IS NOT NULL"
     poll_sql = (
@@ -1227,68 +1298,10 @@ def scenario_wire_to_duckdb_w3(duckdb_cli: str, out_dir: Path) -> dict[str, Any]
     )
     with duckdb_server(duckdb_cli) as (peer_port, _):
         with recorder(peer_port, out_dir / "wire-to-duckdb-w3") as (port, records):
-            conn1 = qw.QuackWireClient("127.0.0.1", port, timeout=15.0)
-            conn2 = qw.QuackWireClient("127.0.0.1", port, timeout=15.0)
-            conn1.connect(TOKEN)
-            conn2.connect(TOKEN)
-
-            u1 = conn1.next_uuid()
-            bg_result: dict[str, Any] = {}
-
-            def run_slow() -> None:
-                t0 = time.monotonic()
-                try:
-                    bg_result["exchange"] = conn1.prepare(slow_sql, query_uuid=u1, timeout=15.0)
-                except Exception as exc:  # noqa: BLE001
-                    bg_result["error"] = repr(exc)
-                bg_result["elapsed_s"] = time.monotonic() - t0
-
-            worker = threading.Thread(target=run_slow, daemon=True)
-            worker.start()
-
-            deadline = time.monotonic() + 5.0
-            observed_conn_id: str | None = None
-            polls = 0
-            while time.monotonic() < deadline:
-                polls += 1
-                ex = conn2.prepare(poll_sql)
-                if isinstance(ex.response.body, qw.Prepared) and ex.response.body.chunks:
-                    rows = ex.response.body.chunks[0].rows
-                    if rows > 0:
-                        observed_conn_id = ex.response.body.chunks[0].columns[0][0]
-                        break
-                time.sleep(0.05)
-
-            assert observed_conn_id == conn1.connection_id, (
-                f"slow query not observed active within 5s (observed={observed_conn_id!r}, expected={conn1.connection_id!r})"
-            )
-
-            cancel_ex = conn2.cancel(u1, target_connection_id=observed_conn_id)
-            assert isinstance(cancel_ex.response.body, qw.Success), cancel_ex.response.body
-
-            worker.join(timeout=5.0)
-            assert not worker.is_alive(), "background PREPARE did not terminate after CANCEL"
-            assert "error" not in bg_result, bg_result["error"]
-            elapsed_s = bg_result["elapsed_s"]
-            assert elapsed_s < 5.0, f"PREPARE took {elapsed_s:.3f}s (>= 5s)"
-            slow_resp = bg_result["exchange"].response.body
-            assert isinstance(slow_resp, qw.RemoteError), f"expected ERROR(100), got {slow_resp!r}"
-            assert "interrupt" in slow_resp.kind.lower() or "interrupt" in slow_resp.message.lower(), slow_resp
-
-            reuse = conn1.prepare("SELECT 43 AS answer")
-            assert isinstance(reuse.response.body, qw.Prepared)
-            assert reuse.response.body.types == [qw.TYPE_INTEGER]
-            assert reuse.response.body.chunks[0].columns == [[43]]
-
-            assert isinstance(conn2.disconnect().response.body, qw.Success)
-            assert isinstance(conn1.disconnect().response.body, qw.Success)
-
-        assert all(r.get("http") == 200 and "decode_error" not in r for r in records)
-        return {
-            "poll_attempts": polls,
-            "cancelled_elapsed_s": round(elapsed_s, 4),
-            "wire_exchanges": len(records),
-        }
+            details = _run_wire_w3(port, slow_sql=slow_sql, poll_sql=poll_sql)
+        _check_wire_trace(records)
+        details["wire_exchanges"] = len(records)
+        return details
 
 
 def scenario_wire_to_moonbit_w1(moonbit_cli: str, out_dir: Path, env: dict[str, str], details: dict[str, Any]) -> dict[str, Any]:
@@ -1307,6 +1320,237 @@ def scenario_wire_to_moonbit_w2(moonbit_cli: str, out_dir: Path, env: dict[str, 
         _check_wire_trace(records)
         details["wire_exchanges"] = len(records)
         return details
+
+
+def scenario_wire_to_moonbit_w3(moonbit_cli: str, out_dir: Path, env: dict[str, str]) -> dict[str, Any]:
+    slow_env = {**env, "QUACK_DEBUG_STEP_DELAY_MS": "150"}
+    slow_sql = "SELECT CAST(i AS INTEGER) AS v FROM range(120000) AS t(i)"
+    poll_sql = (
+        "SELECT connection_id FROM quack_active_connections() "
+        "WHERE state = 'active' AND query LIKE '%range(120000)%' "
+        "AND query NOT LIKE '%quack_active_connections%'"
+    )
+    with moonbit_server(moonbit_cli, slow_env) as (peer_port, _):
+        with recorder(peer_port, out_dir / "wire-to-moonbit-w3") as (port, records):
+            details = _run_wire_w3(
+                port,
+                slow_sql=slow_sql,
+                poll_sql=poll_sql,
+                inline_rows=120000,
+            )
+        _check_wire_trace(records)
+        details["wire_exchanges"] = len(records)
+        return details
+
+
+def _check_large_stream(conn: qw.QuackWireClient) -> tuple[int, int]:
+    prep = conn.prepare("SELECT CAST(i AS INTEGER) AS v FROM range(200000) AS t(i)", inline_rows=0)
+    assert isinstance(prep.response.body, qw.Prepared) and prep.response.body.more, prep.response.body
+    assert prep.response.body.types == [qw.TYPE_INTEGER], prep.response.body.types
+    assert len(prep.response.body.chunks) == 0, prep.response.body.chunks
+    qid = prep.response.body.query_uuid
+
+    idx = 1
+    total_rows = 0
+    total_sum = 0
+    total_batches: int | None = None
+    while True:
+        fx = conn.fetch(qid, idx, idx - 1)
+        assert isinstance(fx.response.body, qw.Fetched), f"FETCH({idx}) failed: {fx.response.body!r}"
+        fb = fx.response.body
+        if fb.chunk_count == 0:
+            total_batches = idx - 1
+            assert fb.batch_index is None and fb.total_batches == total_batches, fb
+            break
+        assert fb.batch_index == idx and fb.total_batches is None, fb
+        for ch in fb.chunks:
+            assert ch.types == [qw.TYPE_INTEGER], ch.types
+            col = ch.columns[0]
+            total_rows += len(col)
+            total_sum += sum(col)
+        idx += 1
+
+    assert total_batches == 98, f"expected 98 batches, got {total_batches}"
+    assert total_rows == 200000, f"expected 200000 rows, got {total_rows}"
+    expected_sum = 200000 * 199999 // 2
+    assert total_sum == expected_sum, f"sum mismatch: {total_sum} != {expected_sum}"
+    assert isinstance(conn.ack(qid).response.body, qw.Success)
+    return total_batches, total_rows
+
+
+def _check_backpressure_recovery(conn: qw.QuackWireClient) -> tuple[str, int]:
+    prep = conn.prepare("SELECT CAST(i AS INTEGER) AS v FROM range(80000) AS t(i)", inline_rows=0)
+    assert isinstance(prep.response.body, qw.Prepared) and prep.response.body.more, prep.response.body
+    qid = prep.response.body.query_uuid
+
+    all_rows: list[int] = []
+    for batch_idx in range(1, 33):
+        fx = conn.fetch(qid, batch_idx, 0)
+        assert isinstance(fx.response.body, qw.Fetched), f"FETCH({batch_idx}, ack=0) failed: {fx.response.body!r}"
+        fb = fx.response.body
+        assert fb.batch_index == batch_idx and fb.chunk_count > 0 and fb.total_batches is None, fb
+        for ch in fb.chunks:
+            assert ch.types == [qw.TYPE_INTEGER], ch.types
+            all_rows.extend(ch.columns[0])
+    assert all_rows == list(range(32 * 2048)), f"initial 32 batches mismatch: len={len(all_rows)}"
+
+    bp_ex = conn.fetch(qid, 33, 0)
+    bp_err = bp_ex.response.body
+    assert isinstance(bp_err, qw.RemoteError), f"expected Out of Memory ERROR(100), got {bp_err!r}"
+    assert "Out of Memory" in bp_err.kind, bp_err
+
+    rec_ex = conn.fetch(qid, 33, 32)
+    rec = rec_ex.response.body
+    assert isinstance(rec, qw.Fetched), f"recovery FETCH(33, ack=32) failed: {rec!r}"
+    assert rec.batch_index == 33 and rec.chunk_count > 0 and rec.total_batches is None, rec
+    rec_rows = [v for ch in rec.chunks for v in ch.columns[0]]
+    assert rec_rows == list(range(32 * 2048, 33 * 2048)), (len(rec_rows), rec_rows[:5])
+    all_rows.extend(rec_rows)
+
+    idx = 34
+    total_batches: int | None = None
+    while True:
+        fx = conn.fetch(qid, idx, idx - 1)
+        assert isinstance(fx.response.body, qw.Fetched), f"FETCH({idx}, ack={idx - 1}) failed: {fx.response.body!r}"
+        fb = fx.response.body
+        if fb.chunk_count == 0:
+            total_batches = idx - 1
+            assert fb.batch_index is None and fb.total_batches == total_batches, fb
+            break
+        assert fb.batch_index == idx and fb.total_batches is None, fb
+        for ch in fb.chunks:
+            assert ch.types == [qw.TYPE_INTEGER], ch.types
+            all_rows.extend(ch.columns[0])
+        idx += 1
+
+    assert total_batches == 40, f"expected 40 batches, got {total_batches}"
+    assert all_rows == list(range(80000)), f"recovered stream mismatch: len={len(all_rows)}"
+    assert isinstance(conn.ack(qid).response.body, qw.Success)
+    return f"{bp_err.kind}: {bp_err.message}", total_batches
+
+
+def _check_lease_expiry_and_reconnect(port: int) -> str:
+    hb_conn = qw.QuackWireClient("127.0.0.1", port, timeout=15.0)
+    hb_res = hb_conn.connect(TOKEN, heartbeat=1)
+    assert isinstance(hb_res.response.body, qw.Connected) and hb_res.response.body.heartbeat == 1, hb_res.response.body
+
+    s1 = hb_conn.prepare("SELECT 1 AS v")
+    assert isinstance(s1.response.body, qw.Prepared) and s1.response.body.chunks[0].columns == [[1]], s1.response.body
+
+    time.sleep(1.25)
+
+    s2 = hb_conn.prepare("SELECT 2 AS v")
+    stale_err = s2.response.body
+    assert isinstance(stale_err, qw.RemoteError), f"expected stale session ERROR(100), got {stale_err!r}"
+    assert "Invalid connection id" in stale_err.message, stale_err
+
+    fresh_conn = qw.QuackWireClient("127.0.0.1", port, timeout=15.0)
+    assert isinstance(fresh_conn.connect(TOKEN).response.body, qw.Connected)
+    s3 = fresh_conn.prepare("SELECT 2 AS v")
+    assert isinstance(s3.response.body, qw.Prepared) and s3.response.body.chunks[0].columns == [[2]], s3.response.body
+    assert isinstance(fresh_conn.disconnect().response.body, qw.Success)
+    return f"{stale_err.kind}: {stale_err.message}"
+
+
+def _check_disconnect_during_prepare(port: int) -> tuple[int, float]:
+    c_disc = qw.QuackWireClient("127.0.0.1", port, timeout=15.0)
+    c_obs = qw.QuackWireClient("127.0.0.1", port, timeout=15.0)
+    assert isinstance(c_disc.connect(TOKEN).response.body, qw.Connected)
+    assert isinstance(c_obs.connect(TOKEN).response.body, qw.Connected)
+
+    disc_conn_id = c_disc.connection_id
+    u_disc = c_disc.next_uuid()
+    slow_sql = "SELECT CAST(i AS INTEGER) AS v FROM range(80000) AS t(i)"
+    poll_sql = (
+        "SELECT connection_id FROM quack_active_connections() "
+        "WHERE state = 'active' AND query LIKE '%range(80000)%' "
+        "AND query NOT LIKE '%quack_active_connections%'"
+    )
+    bg_result: dict[str, Any] = {}
+
+    def run_slow() -> None:
+        t0 = time.monotonic()
+        try:
+            bg_result["exchange"] = c_disc.prepare(
+                slow_sql, query_uuid=u_disc, inline_rows=80000, timeout=15.0
+            )
+        except Exception as exc:  # noqa: BLE001
+            bg_result["error"] = repr(exc)
+        bg_result["elapsed_s"] = time.monotonic() - t0
+
+    worker = threading.Thread(target=run_slow, daemon=True)
+    worker.start()
+
+    deadline = time.monotonic() + 5.0
+    observed_conn_id: str | None = None
+    polls = 0
+    while time.monotonic() < deadline:
+        polls += 1
+        ex = c_obs.prepare(poll_sql)
+        assert isinstance(ex.response.body, qw.Prepared), ex.response.body
+        if ex.response.body.chunks and ex.response.body.chunks[0].rows > 0:
+            observed_conn_id = ex.response.body.chunks[0].columns[0][0]
+            break
+        if not worker.is_alive():
+            break
+        time.sleep(0.05)
+
+    assert observed_conn_id == disc_conn_id, (
+        f"c_disc query not observed active within 5s (observed={observed_conn_id!r}, expected={disc_conn_id!r}, bg={bg_result!r})"
+    )
+
+    disc_ex = c_disc.disconnect()
+    assert isinstance(disc_ex.response.body, qw.Success), disc_ex.response.body
+
+    worker.join(timeout=5.0)
+    assert not worker.is_alive(), "background PREPARE did not terminate after DISCONNECT"
+    assert "error" not in bg_result, bg_result["error"]
+    elapsed_s = bg_result["elapsed_s"]
+    assert elapsed_s < 5.0, f"PREPARE took {elapsed_s:.3f}s (>= 5s) after DISCONNECT"
+    slow_resp = bg_result["exchange"].response.body
+    assert isinstance(slow_resp, qw.RemoteError), f"expected INTERRUPT error, got {slow_resp!r}"
+    assert "interrupt" in slow_resp.kind.lower() or "interrupt" in slow_resp.message.lower(), slow_resp
+
+    after_ex = c_obs.prepare("SELECT connection_id FROM quack_active_connections()")
+    assert isinstance(after_ex.response.body, qw.Prepared), after_ex.response.body
+    remaining_ids = [cid for ch in after_ex.response.body.chunks for cid in ch.columns[0]]
+    assert disc_conn_id not in remaining_ids, (
+        f"disconnected connection {disc_conn_id!r} still listed in quack_active_connections(): {remaining_ids!r}"
+    )
+    assert c_obs.connection_id in remaining_ids, (
+        f"observer connection {c_obs.connection_id!r} missing from quack_active_connections(): {remaining_ids!r}"
+    )
+    assert isinstance(c_obs.disconnect().response.body, qw.Success)
+    return polls, elapsed_s
+
+
+def scenario_wire_to_moonbit_resilience(moonbit_cli: str, out_dir: Path, env: dict[str, str]) -> dict[str, Any]:
+    with moonbit_server(moonbit_cli, env) as (peer_port, _):
+        with recorder(peer_port, out_dir / "wire-to-moonbit-resilience") as (port, records_main):
+            conn = qw.QuackWireClient("127.0.0.1", port, timeout=15.0)
+            assert isinstance(conn.connect(TOKEN).response.body, qw.Connected)
+            large_batches, large_rows = _check_large_stream(conn)
+            bp_error, bp_batches = _check_backpressure_recovery(conn)
+            assert isinstance(conn.disconnect().response.body, qw.Success)
+            lease_error = _check_lease_expiry_and_reconnect(port)
+        _check_wire_trace(records_main)
+
+    slow_env = {**env, "QUACK_DEBUG_STEP_DELAY_MS": "150"}
+    with moonbit_server(moonbit_cli, slow_env) as (peer_port, _):
+        with recorder(peer_port, out_dir / "wire-to-moonbit-resilience" / "disconnect") as (port, records_disc):
+            disc_polls, disc_elapsed_s = _check_disconnect_during_prepare(port)
+        _check_wire_trace(records_disc)
+
+    return {
+        "large_stream_batches": large_batches,
+        "large_stream_rows": large_rows,
+        "backpressure_error": bp_error,
+        "backpressure_recovered_batches": bp_batches,
+        "lease_expired_error": lease_error,
+        "disconnect_poll_attempts": disc_polls,
+        "disconnect_elapsed_s": round(disc_elapsed_s, 4),
+        "wire_exchanges": len(records_main) + len(records_disc),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -4704,16 +4948,22 @@ def main() -> int:
             trace_dir="wire-to-moonbit-w2",
             fn=lambda _: scenario_wire_to_moonbit_w2(args.moonbit, args.out, env),
         )
-        results.append(
-            ScenarioResult(
-                id="wire-to-moonbit-w3",
-                client_kind="wire_verifier",
-                direction="Wire verifier → MoonBit native",
-                status="not_run",
-                reason="pending duckdb.mbt engine cancellation PR",
-            )
+        run_scenario(
+            results,
+            scenario_id="wire-to-moonbit-w3",
+            client_kind="wire_verifier",
+            direction="Wire verifier → MoonBit native",
+            trace_dir="wire-to-moonbit-w3",
+            fn=lambda _: scenario_wire_to_moonbit_w3(args.moonbit, args.out, env),
         )
-        print("[NOT RUN] wire-to-moonbit-w3 (wire_verifier): pending duckdb.mbt engine cancellation PR", flush=True)
+        run_scenario(
+            results,
+            scenario_id="wire-to-moonbit-resilience",
+            client_kind="wire_verifier",
+            direction="Wire verifier → MoonBit native",
+            trace_dir="wire-to-moonbit-resilience",
+            fn=lambda _: scenario_wire_to_moonbit_resilience(args.moonbit, args.out, env),
+        )
         run_scenario(
             results,
             scenario_id="wire-to-moonbit-scalars",

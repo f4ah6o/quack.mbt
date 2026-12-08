@@ -1,16 +1,76 @@
 ///|
+#derive(Eq, Debug)
+pub(all) struct ServerLimits {
+  max_sessions : Int32
+  max_retained_batches : Int32
+  max_stream_buffered_bytes : Int32
+  max_server_buffered_bytes : Int32
+  result_ttl_ms : Int64
+}
+
+///|
+pub fn ServerLimits::default() -> ServerLimits {
+  {
+    max_sessions: 32,
+    max_retained_batches: 32,
+    max_stream_buffered_bytes: 4 * 1024 * 1024,
+    max_server_buffered_bytes: 16 * 1024 * 1024,
+    result_ttl_ms: 60000L,
+  }
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct ServerStats {
+  active_sessions : Int32
+  active_streams : Int32
+  buffered_bytes : Int32
+  peak_buffered_bytes : Int32
+  retained_batches : Int32
+  peak_retained_batches : Int32
+  backpressure_rejections : Int64
+  cancelled_queries : Int64
+  expired_sessions : Int64
+  expired_streams : Int64
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) enum ExchangeStep {
+  Done(Bytes)
+  Yield
+}
+
+///|
+priv struct RetainedBatch {
+  chunk : @codec.Chunk
+  estimated_bytes : Int64
+}
+
+///|
 priv struct Stream {
   id : @codec.QueryId
   types : Array[@codec.Type]
-  chunks : Array[@codec.Chunk?]
-  mut acknowledged : Int32
+  inner : @backend.ResultStream
+  mut retained : Array[RetainedBatch]
+  mut acknowledged : UInt64
+  mut next_batch_index : UInt64
+  mut exhausted : Bool
+  mut buffered_bytes : Int64
+  mut last_used_ms : Int64
 }
 
 ///|
 priv struct Session {
   lease_ms : Int64
+  client_id_hash : String
   mut last_seen : Int64
   mut active_query_id : @codec.QueryId?
+  mut active_sql : String
+  mut query_state : String
+  mut query_started_ms : Int64
+  mut cancel_token : @engine.CancelToken?
+  mut token_gen : UInt64
   mut abort_error : String?
   mut stream : Stream?
 }
@@ -20,29 +80,289 @@ struct Server {
   db : @engine.Database
   token : String
   connection_id : () -> String
+  limits : ServerLimits
   sessions : Map[String, Session]
+  mut total_buffered_bytes : Int64
+  mut peak_buffered_bytes : Int64
+  mut total_retained_batches : Int32
+  mut peak_retained_batches : Int32
+  mut backpressure_rejections : Int64
+  mut cancelled_queries : Int64
+  mut expired_sessions : Int64
+  mut expired_streams : Int64
 }
 
 ///|
-pub fn Server::new(token : String, connection_id : () -> String) -> Server {
-  { db: @backend.new_database(), token, connection_id, sessions: {}, }
+priv struct PrepareJob {
+  server : Server
+  connection : String
+  id : @codec.QueryId
+  token : @engine.CancelToken
+  token_gen : UInt64
+  stream : @backend.ResultStream
+  inline_rows : UInt64?
+  inline_chunks : Array[@codec.Chunk]
+  mut inlined_rows : UInt64
+  mut done_bytes : Bytes?
+  mut interrupted : Bool
+}
+
+///|
+priv enum ExchangeJobState {
+  Immediate(Bytes)
+  Prepare(PrepareJob)
+}
+
+///|
+pub struct ExchangeJob {
+  priv state : ExchangeJobState
+}
+
+///|
+pub fn Server::new(
+  token : String,
+  connection_id : () -> String,
+  limits~ : ServerLimits = ServerLimits::default(),
+) -> Server {
+  {
+    db: @backend.new_database(),
+    token,
+    connection_id,
+    limits,
+    sessions: {},
+    total_buffered_bytes: 0L,
+    peak_buffered_bytes: 0L,
+    total_retained_batches: 0,
+    peak_retained_batches: 0,
+    backpressure_rejections: 0L,
+    cancelled_queries: 0L,
+    expired_sessions: 0L,
+    expired_streams: 0L,
+  }
+}
+
+///|
+fn clamp_i32(value : Int64) -> Int32 {
+  if value <= 0L {
+    0
+  } else if value >= 2147483647L {
+    2147483647
+  } else {
+    value.to_int()
+  }
+}
+
+///|
+pub fn Server::stats(self : Server) -> ServerStats {
+  let mut active_streams = 0
+  for _, session in self.sessions {
+    if session.stream is Some(_) {
+      active_streams += 1
+    }
+  }
+  {
+    active_sessions: self.sessions.length(),
+    active_streams,
+    buffered_bytes: clamp_i32(self.total_buffered_bytes),
+    peak_buffered_bytes: clamp_i32(self.peak_buffered_bytes),
+    retained_batches: self.total_retained_batches,
+    peak_retained_batches: self.peak_retained_batches,
+    backpressure_rejections: self.backpressure_rejections,
+    cancelled_queries: self.cancelled_queries,
+    expired_sessions: self.expired_sessions,
+    expired_streams: self.expired_streams,
+  }
+}
+
+///|
+fn estimate_value_bytes(value : @codec.Value) -> Int64 {
+  match value {
+    Null | Boolean(_) => 1L
+    Float(_) => 4L
+    Signed(_) | Unsigned(_) | Double(_) => 8L
+    Decimal(_, _) | Interval(_, _, _) => 16L
+    Text(text) => 8L + text.length().to_int64() * 2L
+    Binary(bytes) => 8L + bytes.length().to_int64()
+    List(items) => {
+      let mut total = 16L
+      for item in items {
+        total += estimate_value_bytes(item)
+      }
+      total
+    }
+    Struct(fields) => {
+      let mut total = 16L
+      for field in fields {
+        total += estimate_value_bytes(field)
+      }
+      total
+    }
+    Map(entries) => {
+      let mut total = 16L
+      for entry in entries {
+        total += estimate_value_bytes(entry.0)
+        total += estimate_value_bytes(entry.1)
+      }
+      total
+    }
+  }
+}
+
+///|
+fn estimate_chunk_bytes(chunk : @codec.Chunk) -> Int64 {
+  let mut total = 64L
+  for column in chunk.columns {
+    for value in column {
+      total += estimate_value_bytes(value)
+    }
+  }
+  total
+}
+
+///|
+fn hash_client_id(client_id : String) -> String {
+  if client_id == "" {
+    return ""
+  }
+  let mut hash = 0xcbf29ce484222325UL
+  for ch in client_id {
+    hash = hash ^ ch.to_int().to_uint64()
+    hash = hash * 0x100000001b3UL
+  }
+  let digits = "0123456789abcdef"
+  let sb = StringBuilder()
+  for shift in 0..<16 {
+    let nibble = ((hash >> ((15 - shift) * 4)) & 0xfUL).to_int()
+    sb.write_char(digits[nibble].to_int().unsafe_to_char())
+  }
+  sb.to_string()
+}
+
+///|
+fn Server::free_stream(self : Server, session : Session) -> Unit {
+  if session.stream is Some(stream) {
+    stream.inner.close()
+    self.total_buffered_bytes -= stream.buffered_bytes
+    self.total_retained_batches -= stream.retained.length()
+    stream.retained.clear()
+    stream.buffered_bytes = 0L
+    session.stream = None
+  }
+}
+
+///|
+fn Server::retain_batch(
+  self : Server,
+  stream : Stream,
+  chunk : @codec.Chunk,
+) -> Unit {
+  let estimated_bytes = estimate_chunk_bytes(chunk)
+  stream.retained.push({ chunk, estimated_bytes, })
+  stream.buffered_bytes += estimated_bytes
+  self.total_buffered_bytes += estimated_bytes
+  self.total_retained_batches += 1
+  if self.total_buffered_bytes > self.peak_buffered_bytes {
+    self.peak_buffered_bytes = self.total_buffered_bytes
+  }
+  if self.total_retained_batches > self.peak_retained_batches {
+    self.peak_retained_batches = self.total_retained_batches
+  }
+}
+
+///|
+fn Server::evict_retained(
+  self : Server,
+  stream : Stream,
+  count : Int32,
+) -> Unit {
+  let n = if count > stream.retained.length() {
+    stream.retained.length()
+  } else {
+    count
+  }
+  if n <= 0 {
+    return
+  }
+  for i in 0..<n {
+    let bytes = stream.retained[i].estimated_bytes
+    stream.buffered_bytes -= bytes
+    self.total_buffered_bytes -= bytes
+  }
+  self.total_retained_batches -= n
+  let kept = []
+  for i in n..<stream.retained.length() {
+    kept.push(stream.retained[i])
+  }
+  stream.retained = kept
+}
+
+///|
+fn Server::attach_stream(
+  self : Server,
+  session : Session,
+  id : @codec.QueryId,
+  inner : @backend.ResultStream,
+  first_deferred : @codec.Chunk,
+  now_ms : Int64,
+) -> Unit {
+  let stream : Stream = {
+    id,
+    types: inner.types(),
+    inner,
+    retained: [],
+    acknowledged: 0UL,
+    next_batch_index: 2UL,
+    exhausted: false,
+    buffered_bytes: 0L,
+    last_used_ms: now_ms,
+  }
+  self.retain_batch(stream, first_deferred)
+  session.stream = Some(stream)
 }
 
 ///|
 pub fn Server::expire(self : Server, now_ms : Int64) -> Unit {
-  let expired = []
+  let expired_ids = []
   for id, session in self.sessions {
     if now_ms - session.last_seen >= session.lease_ms {
-      expired.push(id)
+      expired_ids.push(id)
+    } else if session.stream is Some(stream) {
+      let idle_ms = now_ms - stream.last_used_ms
+      if idle_ms >= self.limits.result_ttl_ms &&
+        (self.limits.result_ttl_ms > 0L || now_ms > stream.last_used_ms) {
+        if session.cancel_token is Some(token) {
+          token.cancel()
+        }
+        session.cancel_token = None
+        self.free_stream(session)
+        session.query_state = "expired"
+        session.abort_error = Some("Interrupted: result stream expired")
+        self.expired_streams += 1L
+      }
     }
   }
-  for id in expired {
-    self.sessions.remove(id)
+  for id in expired_ids {
+    if self.sessions.get(id) is Some(session) {
+      if session.cancel_token is Some(token) {
+        token.cancel()
+      }
+      session.cancel_token = None
+      self.free_stream(session)
+      self.sessions.remove(id)
+      self.expired_sessions += 1L
+    }
   }
 }
 
 ///|
 pub fn Server::close(self : Server) -> Unit {
+  for _, session in self.sessions {
+    if session.cancel_token is Some(token) {
+      token.cancel()
+    }
+    session.cancel_token = None
+    self.free_stream(session)
+  }
   self.sessions.clear()
 }
 
@@ -62,110 +382,648 @@ fn failure(kind : String, message : String) -> @codec.Message {
 }
 
 ///|
-fn Server::handle(
+fn execution_error_message(error : @backend.ExecutionError) -> @codec.Message {
+  match error {
+    @backend.Interrupted(msg) => failure("INTERRUPT", msg)
+    @backend.Sql(msg) => failure("Invalid Input", msg)
+    @backend.Unsupported(msg) => failure("Not implemented", msg)
+    @backend.Limit(msg) => failure("Out of Memory", msg)
+  }
+}
+
+///|
+fn encode_wire_error(error : @codec.WireError) -> Bytes raise @codec.WireError {
+  match error {
+    @codec.Unsupported(message) =>
+      @codec.encode(failure("Not implemented", message))
+    @codec.Malformed(message) =>
+      @codec.encode(failure("Serialization", message))
+    @codec.Limit(message) => @codec.encode(failure("Out of Memory", message))
+  }
+}
+
+///|
+fn apply_execution_error_to_session(
+  session : Session,
+  error : @backend.ExecutionError,
+) -> Unit {
+  session.cancel_token = None
+  match error {
+    @backend.Interrupted(msg) => {
+      session.query_state = "cancelled"
+      session.abort_error = Some(msg)
+    }
+    _ => session.query_state = "error"
+  }
+}
+
+///|
+fn is_ident_char(ch : Char) -> Bool {
+  ch.is_ascii_alphabetic() || ch.is_ascii_digit() || ch == '_'
+}
+
+///|
+fn is_ascii_ws(ch : Char) -> Bool {
+  ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'
+}
+
+///|
+fn match_keyword_at(
+  chars : Array[Char],
+  start : Int32,
+  target : String,
+) -> Bool {
+  if start + target.length() > chars.length() {
+    return false
+  }
+  for i in 0..<target.length() {
+    if chars[start + i].to_ascii_lowercase() !=
+      target[i].to_int().unsafe_to_char() {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn rewrite_active_connections_sql(sql : String) -> String? {
+  let chars = sql.to_array()
+  let n = chars.length()
+  let sb = StringBuilder()
+  let mut i = 0
+  let mut rewritten = false
+  let target = "quack_active_connections"
+  let target_len = target.length()
+  while i < n {
+    let c = chars[i]
+    // Plain single-quoted string literal ('...' with '' escapes).
+    if c == '\'' {
+      sb.write_char(c)
+      i += 1
+      while i < n {
+        sb.write_char(chars[i])
+        if chars[i] == '\'' {
+          i += 1
+          if i < n && chars[i] == '\'' {
+            sb.write_char(chars[i])
+            i += 1
+          } else {
+            break
+          }
+        } else {
+          i += 1
+        }
+      }
+    } else if (c == 'E' || c == 'e') && i + 1 < n && chars[i + 1] == '\'' {
+      // Escape string literal E'...'.
+      sb.write_char(c)
+      sb.write_char('\'')
+      i += 2
+      while i < n {
+        let ch = chars[i]
+        sb.write_char(ch)
+        if ch == '\\' && i + 1 < n {
+          i += 1
+          sb.write_char(chars[i])
+          i += 1
+        } else if ch == '\'' {
+          i += 1
+          if i < n && chars[i] == '\'' {
+            sb.write_char(chars[i])
+            i += 1
+          } else {
+            break
+          }
+        } else {
+          i += 1
+        }
+      }
+    } else if c == '"' {
+      // Double-quoted identifier ("..." with "" escapes).
+      sb.write_char(c)
+      i += 1
+      while i < n {
+        sb.write_char(chars[i])
+        if chars[i] == '"' {
+          i += 1
+          if i < n && chars[i] == '"' {
+            sb.write_char(chars[i])
+            i += 1
+          } else {
+            break
+          }
+        } else {
+          i += 1
+        }
+      }
+    } else if c == '-' && i + 1 < n && chars[i + 1] == '-' {
+      // Line comment.
+      while i < n && chars[i] != '\n' {
+        sb.write_char(chars[i])
+        i += 1
+      }
+    } else if c == '/' && i + 1 < n && chars[i + 1] == '*' {
+      // Nested block comment.
+      sb.write_char('/')
+      sb.write_char('*')
+      i += 2
+      let mut depth = 1
+      while i < n && depth > 0 {
+        if chars[i] == '/' && i + 1 < n && chars[i + 1] == '*' {
+          sb.write_char('/')
+          sb.write_char('*')
+          depth += 1
+          i += 2
+        } else if chars[i] == '*' && i + 1 < n && chars[i + 1] == '/' {
+          sb.write_char('*')
+          sb.write_char('/')
+          depth -= 1
+          i += 2
+        } else {
+          sb.write_char(chars[i])
+          i += 1
+        }
+      }
+    } else if c == '$' {
+      // Dollar-quoted string literal: $$...$$ or $tag$...$tag$.
+      let mut tag_end = i + 1
+      let is_dollar_tag = if tag_end < n && chars[tag_end] == '$' {
+        true
+      } else if tag_end < n &&
+        (chars[tag_end].is_ascii_alphabetic() || chars[tag_end] == '_') {
+        let mut j = tag_end
+        while j < n &&
+              (
+                chars[j].is_ascii_alphabetic() ||
+                chars[j].is_ascii_digit() ||
+                chars[j] == '_'
+              ) {
+          j += 1
+        }
+        if j < n && chars[j] == '$' {
+          tag_end = j
+          true
+        } else {
+          false
+        }
+      } else {
+        false
+      }
+      if is_dollar_tag {
+        let tag_len = tag_end - (i + 1)
+        let mut close_start = -1
+        let mut k = tag_end + 1
+        while k < n && close_start < 0 {
+          if chars[k] == '$' &&
+            k + 1 + tag_len < n &&
+            chars[k + 1 + tag_len] == '$' {
+            let mut matched = true
+            for t in 0..<tag_len {
+              if chars[i + 1 + t] != chars[k + 1 + t] {
+                matched = false
+                break
+              }
+            }
+            if matched {
+              close_start = k
+              break
+            }
+          }
+          k += 1
+        }
+        let end = if close_start < 0 { n } else { close_start + tag_len + 2 }
+        while i < end {
+          sb.write_char(chars[i])
+          i += 1
+        }
+      } else {
+        sb.write_char(c)
+        i += 1
+      }
+    } else if (i == 0 || !is_ident_char(chars[i - 1])) &&
+      match_keyword_at(chars, i, target) {
+      let mut j = i + target_len
+      while j < n && is_ascii_ws(chars[j]) {
+        j += 1
+      }
+      if j < n && chars[j] == '(' {
+        let mut k = j + 1
+        while k < n && is_ascii_ws(chars[k]) {
+          k += 1
+        }
+        if k < n && chars[k] == ')' {
+          sb.write_string(target)
+          i = k + 1
+          rewritten = true
+          continue
+        }
+      }
+      sb.write_char(c)
+      i += 1
+    } else {
+      sb.write_char(c)
+      i += 1
+    }
+  }
+  if rewritten {
+    Some(sb.to_string())
+  } else {
+    None
+  }
+}
+
+///|
+fn sql_quote(text : String) -> String {
+  let sb = StringBuilder()
+  sb.write_char('\'')
+  for ch in text {
+    if ch == '\'' {
+      sb.write_string("''")
+    } else {
+      sb.write_char(ch)
+    }
+  }
+  sb.write_char('\'')
+  sb.to_string()
+}
+
+///|
+fn Server::build_active_connections_db(self : Server) -> @engine.Database {
+  let db = @engine.Database::new()
+  ignore(
+    db.execute(
+      "CREATE TABLE quack_active_connections(server_id VARCHAR, connection_id VARCHAR, query VARCHAR, state VARCHAR, client_id_hash VARCHAR, cached_rows BIGINT, query_started_at TIMESTAMP)",
+    ),
+  )
+  if self.sessions.is_empty() {
+    return db
+  }
+  let rows = []
+  for conn_id, session in self.sessions {
+    let mut cached_rows = 0L
+    if session.stream is Some(stream) {
+      for batch in stream.retained {
+        cached_rows += batch.chunk.rows.to_int64()
+      }
+    }
+    let started_sql = match session.active_query_id {
+      Some(_) =>
+        sql_quote(@engine.timestamp_string(session.query_started_ms * 1000L)) +
+        "::TIMESTAMP"
+      None => "NULL::TIMESTAMP"
+    }
+    rows.push(
+      "('quack.mbt', \{sql_quote(conn_id)}, \{sql_quote(session.active_sql)}, \{sql_quote(session.query_state)}, \{sql_quote(session.client_id_hash)}, \{cached_rows}, \{started_sql})",
+    )
+  }
+  let insert_sql = "INSERT INTO quack_active_connections VALUES " +
+    rows.join(", ")
+  ignore(db.execute(insert_sql))
+  db
+}
+
+///|
+fn Server::finalize_prepare(
+  self : Server,
+  connection : String,
+  id : @codec.QueryId,
+  token_gen : UInt64,
+  stream : @backend.ResultStream,
+  inline_chunks : Array[@codec.Chunk],
+  first_deferred : @codec.Chunk?,
+  now_ms : Int64,
+) -> Bytes raise @codec.WireError {
+  if first_deferred is Some(_) &&
+    self.sessions.get(connection) is Some(session) &&
+    session.token_gen == token_gen &&
+    self.total_buffered_bytes > 0L &&
+    self.total_buffered_bytes >=
+    self.limits.max_server_buffered_bytes.to_int64() {
+    stream.close()
+    session.cancel_token = None
+    session.query_state = "error"
+    self.backpressure_rejections += 1L
+    return @codec.encode(
+      failure(
+        "Out of Memory", "Result buffer limit exceeded; acknowledge earlier batches before fetching ahead",
+      ),
+    )
+  }
+  let more = first_deferred is Some(_)
+  let result : @codec.QueryResult = {
+    types: stream.types(),
+    names: stream.names(),
+    chunks: inline_chunks,
+    more,
+  }
+  let encoded = @codec.encode(response(Prepared(result, id))) catch {
+    error => {
+      stream.close()
+      if self.sessions.get(connection) is Some(session) &&
+        session.token_gen == token_gen {
+        session.cancel_token = None
+        session.query_state = "error"
+      }
+      return encode_wire_error(error)
+    }
+  }
+  if self.sessions.get(connection) is Some(session) &&
+    session.token_gen == token_gen {
+    match first_deferred {
+      None => {
+        stream.close()
+        session.cancel_token = None
+        session.query_state = "finished"
+      }
+      Some(chunk) => self.attach_stream(session, id, stream, chunk, now_ms)
+    }
+  } else {
+    stream.close()
+  }
+  encoded
+}
+
+///|
+fn inline_target_reached(
+  inline_rows : UInt64?,
+  inline_chunks : Array[@codec.Chunk],
+  inlined_rows : UInt64,
+) -> Bool {
+  match inline_rows {
+    Some(0UL) => true
+    Some(limit) => inline_chunks.length() >= 64 || inlined_rows >= limit
+    None => inline_chunks.length() >= 1
+  }
+}
+
+///|
+fn Server::execute_active_connections(
+  self : Server,
+  connection : String,
+  session : Session,
+  token_gen : UInt64,
+  rewritten_sql : String,
+  id : @codec.QueryId,
+  inline_rows : UInt64?,
+  now_ms : Int64,
+) -> Bytes raise @codec.WireError {
+  let db = self.build_active_connections_db()
+  let stream = @backend.open_stream(db, rewritten_sql) catch {
+    error => {
+      apply_execution_error_to_session(session, error)
+      return @codec.encode(execution_error_message(error))
+    }
+  }
+  let inline_chunks = []
+  let mut inlined_rows = 0UL
+  let mut first_deferred : @codec.Chunk? = None
+  while true {
+    let pulled = stream.next_chunk() catch {
+      error => {
+        stream.close()
+        apply_execution_error_to_session(session, error)
+        return @codec.encode(execution_error_message(error))
+      }
+    }
+    match pulled {
+      None => break
+      Some(chunk) =>
+        if inline_target_reached(inline_rows, inline_chunks, inlined_rows) {
+          first_deferred = Some(chunk)
+          break
+        } else {
+          inline_chunks.push(chunk)
+          inlined_rows += chunk.rows.to_uint64()
+        }
+    }
+  }
+  self.finalize_prepare(
+    connection, id, token_gen, stream, inline_chunks, first_deferred, now_ms,
+  )
+}
+
+///|
+fn PrepareJob::check_cancelled(self : PrepareJob) -> Bool {
+  if self.token.is_cancelled() {
+    return true
+  }
+  match self.server.sessions.get(self.connection) {
+    None => true
+    Some(session) =>
+      session.token_gen != self.token_gen || session.cancel_token is None
+  }
+}
+
+///|
+pub fn ExchangeJob::is_cancelled(self : ExchangeJob) -> Bool {
+  match self.state {
+    Immediate(_) => false
+    Prepare(job) =>
+      if job.done_bytes is Some(_) {
+        job.interrupted
+      } else {
+        job.check_cancelled()
+      }
+  }
+}
+
+///|
+pub fn ExchangeJob::close(self : ExchangeJob) -> Unit {
+  if self.state is Prepare(job) && job.done_bytes is None {
+    job.token.cancel()
+    job.stream.close()
+    job.interrupted = true
+    job.done_bytes = Some(b"")
+    if job.server.sessions.get(job.connection) is Some(session) &&
+      session.token_gen == job.token_gen {
+      session.cancel_token = None
+      session.query_state = "cancelled"
+    }
+  }
+}
+
+///|
+pub fn ExchangeJob::step(
+  self : ExchangeJob,
+  now_ms : Int64,
+) -> ExchangeStep raise @codec.WireError {
+  let job = match self.state {
+    Immediate(bytes) => return Done(bytes)
+    Prepare(job) => job
+  }
+  if job.done_bytes is Some(bytes) {
+    return Done(bytes)
+  }
+  job.server.expire(now_ms)
+  if job.check_cancelled() {
+    job.stream.close()
+    if job.server.sessions.get(job.connection) is Some(session) &&
+      session.token_gen == job.token_gen {
+      session.cancel_token = None
+      session.query_state = "cancelled"
+      session.abort_error = Some("Interrupted: query was cancelled")
+    }
+    let bytes = @codec.encode(
+      failure("INTERRUPT", "Interrupted: query was cancelled"),
+    )
+    job.interrupted = true
+    job.done_bytes = Some(bytes)
+    return Done(bytes)
+  }
+  let target_reached = inline_target_reached(
+    job.inline_rows,
+    job.inline_chunks,
+    job.inlined_rows,
+  )
+  let pulled = job.stream.next_chunk() catch {
+    error => {
+      job.stream.close()
+      if job.server.sessions.get(job.connection) is Some(session) &&
+        session.token_gen == job.token_gen {
+        apply_execution_error_to_session(session, error)
+      }
+      if error is @backend.Interrupted(_) {
+        job.interrupted = true
+      }
+      let bytes = @codec.encode(execution_error_message(error))
+      job.done_bytes = Some(bytes)
+      return Done(bytes)
+    }
+  }
+  match pulled {
+    Some(chunk) if !target_reached => {
+      job.inline_chunks.push(chunk)
+      job.inlined_rows += chunk.rows.to_uint64()
+      Yield
+    }
+    _ => {
+      let bytes = job.server.finalize_prepare(
+        job.connection,
+        job.id,
+        job.token_gen,
+        job.stream,
+        job.inline_chunks,
+        pulled,
+        now_ms,
+      )
+      job.done_bytes = Some(bytes)
+      Done(bytes)
+    }
+  }
+}
+
+///|
+fn Server::handle_connect(
+  self : Server,
+  connect : @codec.Connect,
+  now_ms : Int64,
+) -> @codec.Message {
+  if connect.minimum > 3UL || connect.maximum < 3UL {
+    return failure(
+      "Invalid Input", "unsupported Quack version, expected version 3",
+    )
+  }
+  if connect.heartbeat == 0UL || connect.heartbeat > 9223372036854775UL {
+    return failure("Invalid Input", "invalid heartbeat lease")
+  }
+  if connect.token != self.token {
+    return failure("Invalid Input", "Authentication failed")
+  }
+  if self.sessions.length() >= self.limits.max_sessions {
+    return failure("Out of Memory", "session limit reached")
+  }
+  let id = (self.connection_id)()
+  if id.length() == 0 || id.length() > 128 || self.sessions.contains(id) {
+    return failure("Internal", "host produced an invalid connection identity")
+  }
+  self.sessions[id] = {
+    lease_ms: connect.heartbeat.reinterpret_as_int64() * 1000L,
+    client_id_hash: hash_client_id(connect.client_id),
+    last_seen: now_ms,
+    active_query_id: None,
+    active_sql: "",
+    query_state: "idle",
+    query_started_ms: 0L,
+    cancel_token: None,
+    token_gen: 0UL,
+    abort_error: None,
+    stream: None,
+  }
+  response(
+    Connected({
+      version: "quack.mbt",
+      platform: "MoonBit",
+      protocol: 3UL,
+      heartbeat: connect.heartbeat,
+    }),
+    connection=id,
+  )
+}
+
+///|
+fn Server::handle_non_prepare(
   self : Server,
   request : @codec.Message,
   now_ms : Int64,
 ) -> @codec.Message {
   if request.body is Connect(connect) {
-    if connect.minimum > 3UL || connect.maximum < 3UL {
-      return failure(
-        "Invalid Input", "unsupported Quack version, expected version 3",
-      )
-    }
-    if connect.heartbeat == 0UL || connect.heartbeat > 9223372036854775UL {
-      return failure("Invalid Input", "invalid heartbeat lease")
-    }
-    if connect.token != self.token {
-      return failure("Invalid Input", "Authentication failed")
-    }
-    if self.sessions.length() >= 32 {
-      return failure("Out of Memory", "session limit reached")
-    }
-    let id = (self.connection_id)()
-    if id.length() == 0 || id.length() > 128 || self.sessions.contains(id) {
-      return failure("Internal", "host produced an invalid connection identity")
-    }
-    self.sessions[id] = {
-      lease_ms: connect.heartbeat.reinterpret_as_int64() * 1000L,
-      last_seen: now_ms,
-      active_query_id: None,
-      abort_error: None,
-      stream: None,
-    }
-    return response(
-      Connected({
-        version: "quack.mbt",
-        platform: "MoonBit",
-        protocol: 3UL,
-        heartbeat: connect.heartbeat,
-      }),
-      connection=id,
-    )
+    return self.handle_connect(connect, now_ms)
   }
   guard self.sessions.get(request.connection) is Some(session) else {
     return failure("Invalid Input", "Invalid connection id")
   }
   session.last_seen = now_ms
   match request.body {
-    Prepare(sql, id, inline_rows) => {
-      session.active_query_id = Some(id)
-      session.abort_error = None
-      session.stream = None
-      let result = @backend.execute(self.db, sql) catch {
-        @backend.Sql(message) => return failure("Invalid Input", message)
-        @backend.Unsupported(message) =>
-          return failure("Not implemented", message)
-        @backend.Limit(message) => return failure("Out of Memory", message)
-      }
-      let inline_count = match inline_rows {
-        Some(0UL) => 0
-        Some(limit) => {
-          let mut count = 0
-          let mut inlined_rows = 0UL
-          while count < result.chunks.length() && inlined_rows < limit {
-            inlined_rows += result.chunks[count].rows.to_uint64()
-            count += 1
-          }
-          count
-        }
-        None => if result.chunks.is_empty() { 0 } else { 1 }
-      }
-      let chunks = []
-      for i in 0..<inline_count {
-        chunks.push(result.chunks[i])
-      }
-      let remaining = []
-      for i in inline_count..<result.chunks.length() {
-        remaining.push(Some(result.chunks[i]))
-      }
-      let more = !remaining.is_empty()
-      if more {
-        session.stream = Some({
-          id,
-          types: result.types,
-          chunks: remaining,
-          acknowledged: 0,
-        })
-      }
-      response(Prepared({ ..result, chunks, more, }, id))
-    }
-    Fetch(id, index, ack) => fetch(session, id, index, ack)
+    Fetch(id, index, ack) => self.fetch(session, id, index, ack, now_ms)
     Cancel(id) => {
       let is_wildcard = id == { upper: 0L, lower: 0UL, }
       if !is_wildcard && session.active_query_id != Some(id) {
         failure("Invalid Input", "Attempted to cancel a different query")
       } else {
-        session.stream = None
+        let had_active = session.stream is Some(_) ||
+          (
+            session.cancel_token is Some(token) &&
+            !token.is_cancelled() &&
+            session.query_state == "active"
+          )
+        if session.cancel_token is Some(token) {
+          token.cancel()
+        }
+        session.cancel_token = None
+        self.free_stream(session)
         if session.active_query_id is Some(_) {
+          session.query_state = "cancelled"
           session.abort_error = Some("Interrupted: query was cancelled")
+        }
+        if had_active {
+          self.cancelled_queries += 1L
         }
         response(Success)
       }
     }
-    Ack(_) => response(Success)
+    Ack(id) => {
+      if session.stream is Some(stream) {
+        let is_zero = id == { upper: 0L, lower: 0UL, }
+        if !is_zero && stream.id != id {
+          return failure(
+            "Invalid Input", "Attempted to acknowledge a different query",
+          )
+        }
+        session.cancel_token = None
+        self.free_stream(session)
+        if session.query_state == "active" {
+          session.query_state = "finished"
+        }
+      }
+      response(Success)
+    }
     Heartbeat => response(Success)
     Disconnect => {
+      if session.cancel_token is Some(token) {
+        token.cancel()
+      }
+      session.cancel_token = None
+      self.free_stream(session)
       self.sessions.remove(request.connection)
       response(Success)
     }
@@ -174,11 +1032,13 @@ fn Server::handle(
 }
 
 ///|
-fn fetch(
+fn Server::fetch(
+  self : Server,
   session : Session,
   id : @codec.QueryId,
   index : UInt64,
   ack : UInt64,
+  now_ms : Int64,
 ) -> @codec.Message {
   if session.stream is None &&
     session.active_query_id == Some(id) &&
@@ -191,18 +1051,54 @@ fn fetch(
   if index == 0UL {
     return failure("Invalid Input", "FETCH_REQUEST is missing its batch index")
   }
-  let total_batches = stream.chunks.length().to_uint64()
-  let ack_limit = if ack > total_batches {
-    stream.chunks.length()
-  } else {
-    ack.to_int()
+  stream.last_used_ms = now_ms
+  let max_ack = stream.next_batch_index - 1UL
+  let ack_target = if ack > max_ack { max_ack } else { ack }
+  if ack_target > stream.acknowledged {
+    let evict_count = (ack_target - stream.acknowledged).to_int()
+    self.evict_retained(stream, evict_count)
+    stream.acknowledged = ack_target
   }
-  if ack_limit > stream.acknowledged {
-    for i in stream.acknowledged..<ack_limit {
-      stream.chunks[i] = None
+  if index <= stream.acknowledged {
+    return failure(
+      "Invalid Input", "Result batch has already been acknowledged",
+    )
+  }
+  while !stream.exhausted && stream.next_batch_index <= index {
+    if !stream.retained.is_empty() &&
+      (
+        stream.retained.length() >= self.limits.max_retained_batches ||
+        stream.buffered_bytes >=
+        self.limits.max_stream_buffered_bytes.to_int64() ||
+        self.total_buffered_bytes >=
+        self.limits.max_server_buffered_bytes.to_int64()
+      ) {
+      self.backpressure_rejections += 1L
+      return failure(
+        "Out of Memory", "Result buffer limit exceeded; acknowledge earlier batches before fetching ahead",
+      )
     }
-    stream.acknowledged = ack_limit
+    let next = stream.inner.next_chunk() catch {
+      error => {
+        self.free_stream(session)
+        apply_execution_error_to_session(session, error)
+        return execution_error_message(error)
+      }
+    }
+    match next {
+      None => {
+        stream.exhausted = true
+        stream.inner.close()
+        session.cancel_token = None
+        session.query_state = "finished"
+      }
+      Some(chunk) => {
+        self.retain_batch(stream, chunk)
+        stream.next_batch_index += 1UL
+      }
+    }
   }
+  let total_batches = stream.next_batch_index - 1UL
   if index > total_batches {
     return response(
       Fetched({
@@ -213,20 +1109,97 @@ fn fetch(
       }),
     )
   }
-  let offset = (index - 1UL).to_int()
-  guard stream.chunks[offset] is Some(chunk) else {
-    return failure(
-      "Invalid Input", "Result batch has already been acknowledged",
-    )
-  }
+  let offset = (index - stream.acknowledged - 1UL).to_int()
+  let batch = stream.retained[offset]
   response(
     Fetched({
       types: stream.types,
-      chunks: [chunk],
+      chunks: [batch.chunk],
       index: Some(index),
       total: None,
     }),
   )
+}
+
+///|
+pub fn Server::start_exchange(
+  self : Server,
+  bytes : Bytes,
+  now_ms : Int64,
+) -> ExchangeJob raise @codec.WireError {
+  self.expire(now_ms)
+  let request = @codec.decode(bytes) catch {
+    error => return { state: Immediate(encode_wire_error(error)), }
+  }
+  if request.body is Prepare(sql, id, inline_rows) {
+    guard self.sessions.get(request.connection) is Some(session) else {
+      return {
+        state: Immediate(
+          @codec.encode(failure("Invalid Input", "Invalid connection id")),
+        ),
+      }
+    }
+    session.last_seen = now_ms
+    if session.cancel_token is Some(prev) {
+      prev.cancel()
+    }
+    self.free_stream(session)
+    let token = @engine.CancelToken::new()
+    session.token_gen += 1UL
+    let token_gen = session.token_gen
+    session.cancel_token = Some(token)
+    session.query_state = "active"
+    session.active_sql = sql
+    session.active_query_id = Some(id)
+    session.query_started_ms = now_ms
+    session.abort_error = None
+    if rewrite_active_connections_sql(sql) is Some(rewritten_sql) {
+      let encoded = self.execute_active_connections(
+        request.connection,
+        session,
+        token_gen,
+        rewritten_sql,
+        id,
+        inline_rows,
+        now_ms,
+      )
+      return { state: Immediate(encoded), }
+    }
+    let stream = @backend.open_stream(self.db, sql, cancel=Some(token)) catch {
+      error => {
+        apply_execution_error_to_session(session, error)
+        return {
+          state: Immediate(@codec.encode(execution_error_message(error))),
+        }
+      }
+    }
+    return {
+      state: Prepare({
+        server: self,
+        connection: request.connection,
+        id,
+        token,
+        token_gen,
+        stream,
+        inline_rows,
+        inline_chunks: [],
+        inlined_rows: 0UL,
+        done_bytes: None,
+        interrupted: false,
+      }),
+    }
+  }
+  let encoded = @codec.encode(self.handle_non_prepare(request, now_ms)) catch {
+    error => {
+      if self.sessions.get(request.connection) is Some(session) {
+        session.cancel_token = None
+        session.query_state = "error"
+        self.free_stream(session)
+      }
+      encode_wire_error(error)
+    }
+  }
+  { state: Immediate(encoded), }
 }
 
 ///|
@@ -235,28 +1208,16 @@ pub fn Server::exchange(
   bytes : Bytes,
   now_ms : Int64,
 ) -> Bytes raise @codec.WireError {
-  self.expire(now_ms)
-  let request = @codec.decode(bytes) catch {
-    @codec.Unsupported(message) =>
-      return @codec.encode(failure("Not implemented", message))
-    @codec.Malformed(message) =>
-      return @codec.encode(failure("Serialization", message))
-    @codec.Limit(message) =>
-      return @codec.encode(failure("Out of Memory", message))
-  }
-  @codec.encode(self.handle(request, now_ms)) catch {
-    error => {
-      if self.sessions.get(request.connection) is Some(session) {
-        session.stream = None
+  let job = self.start_exchange(bytes, now_ms)
+  let mut reply = b""
+  while true {
+    match job.step(now_ms) {
+      Done(result) => {
+        reply = result
+        break
       }
-      match error {
-        @codec.Unsupported(message) =>
-          @codec.encode(failure("Not implemented", message))
-        @codec.Malformed(message) =>
-          @codec.encode(failure("Serialization", message))
-        @codec.Limit(message) =>
-          @codec.encode(failure("Out of Memory", message))
-      }
+      Yield => ()
     }
   }
+  reply
 }

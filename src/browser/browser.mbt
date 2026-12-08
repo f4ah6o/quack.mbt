@@ -11,6 +11,12 @@ let client : @client.Client = @client.Client::new()
 let server : Ref[@server.Server?] = Ref(None)
 
 ///|
+let jobs : Map[Int32, @server.ExchangeJob] = Map([])
+
+///|
+let next_job_id : Ref[Int32] = Ref(1)
+
+///|
 #export_name("input_size")
 pub fn input_size(size : Int32) -> Unit {
   guard size >= 0 && size <= @codec.max_message_bytes else { return }
@@ -327,7 +333,91 @@ fn receive() -> Bytes raise {
 ///|
 priv suberror BridgeError {
   MissingServer
+  MissingJob
+  InvalidJobId
   UnknownOperation
+}
+
+///|
+fn allocate_job_id() -> Int32 {
+  let mut id = next_job_id.val
+  if id <= 0 {
+    id = 1
+  }
+  while jobs.contains(id) {
+    id = if id == 2147483647 { 1 } else { id + 1 }
+  }
+  next_job_id.val = if id == 2147483647 { 1 } else { id + 1 }
+  id
+}
+
+///|
+fn parse_job_id(text : String) -> Int32 raise BridgeError {
+  if text.length() == 0 {
+    raise InvalidJobId
+  }
+  let mut acc = 0L
+  for ch in text {
+    let code = ch.to_int()
+    if code < 48 || code > 57 {
+      raise InvalidJobId
+    }
+    acc = acc * 10L + (code - 48).to_int64()
+    if acc > 2147483647L {
+      raise InvalidJobId
+    }
+  }
+  if acc <= 0L {
+    raise InvalidJobId
+  }
+  acc.to_int()
+}
+
+///|
+fn server_stats_json(stats : @server.ServerStats) -> Bytes {
+  store_json({
+    "active_sessions": Json::number(stats.active_sessions.to_double()),
+    "active_streams": Json::number(stats.active_streams.to_double()),
+    "buffered_bytes": Json::number(stats.buffered_bytes.to_double()),
+    "peak_buffered_bytes": Json::number(stats.peak_buffered_bytes.to_double()),
+    "retained_batches": Json::number(stats.retained_batches.to_double()),
+    "peak_retained_batches": Json::number(
+      stats.peak_retained_batches.to_double(),
+    ),
+    "backpressure_rejections": Json::number(
+      stats.backpressure_rejections.to_double(),
+    ),
+    "cancelled_queries": Json::number(stats.cancelled_queries.to_double()),
+    "expired_sessions": Json::number(stats.expired_sessions.to_double()),
+    "expired_streams": Json::number(stats.expired_streams.to_double()),
+  })
+}
+
+///|
+fn step_exchange(now_ms : Int64) -> (Int32, Bytes) raise {
+  guard server.val is Some(_) else { raise MissingServer }
+  let job_id = parse_job_id(input_text())
+  guard jobs.get(job_id) is Some(job) else { raise MissingJob }
+  let step = {
+    errdefer jobs.remove(job_id)
+    job.step(now_ms)
+  }
+  match step {
+    @server.Done(bytes) => {
+      jobs.remove(job_id)
+      (0, bytes)
+    }
+    @server.Yield => (2, b"")
+  }
+}
+
+///|
+fn close_jobs() -> Unit {
+  for _, job in jobs {
+    job.close()
+  }
+  jobs.clear()
+  next_job_id.val = 1
 }
 
 ///|
@@ -339,6 +429,10 @@ fn operate(op : Int32, now_ms : Int64) -> Bytes raise {
     3 => client.heartbeat()
     4 => receive()
     5 => {
+      close_jobs()
+      if server.val is Some(old) {
+        old.close()
+      }
       let prefix = input_text()
       let counter = Ref(0UL)
       server.val = Some(
@@ -360,6 +454,7 @@ fn operate(op : Int32, now_ms : Int64) -> Bytes raise {
       b""
     }
     8 => {
+      close_jobs()
       if server.val is Some(instance) {
         instance.close()
       }
@@ -368,7 +463,36 @@ fn operate(op : Int32, now_ms : Int64) -> Bytes raise {
     }
     9 => client.fetch()
     10 => client.cancel()
+    11 => {
+      guard server.val is Some(instance) else { raise MissingServer }
+      let job = instance.start_exchange(Bytes::from_array(input.val), now_ms)
+      let job_id = allocate_job_id()
+      jobs[job_id] = job
+      @utf8.encode(job_id.to_string())
+    }
+    13 => client.encode_cancel_active()
+    14 => {
+      guard server.val is Some(instance) else { raise MissingServer }
+      server_stats_json(instance.stats())
+    }
+    15 => client.query(input_text(), inline_rows=Some(0UL))
+    16 => {
+      let job_id = parse_job_id(input_text())
+      match jobs.get(job_id) {
+        Some(job) => if job.is_cancelled() { b"\x01" } else { b"\x00" }
+        None => b"\x01"
+      }
+    }
     _ => raise UnknownOperation
+  }
+}
+
+///|
+fn operate_status(op : Int32, now_ms : Int64) -> (Int32, Bytes) raise {
+  if op == 12 {
+    step_exchange(now_ms)
+  } else {
+    (0, operate(op, now_ms))
   }
 }
 
@@ -376,7 +500,7 @@ fn operate(op : Int32, now_ms : Int64) -> Bytes raise {
 #export_name("operation")
 pub fn operation(op : Int32, now_ms : Double) -> Int32 {
   output.val = b""
-  output.val = operate(op, now_ms.to_int64()) catch {
+  let (status, bytes) = operate_status(op, now_ms.to_int64()) catch {
     @client.Remote(error) => {
       output.val = store_json({
         "error": Json::string(error.message),
@@ -393,5 +517,6 @@ pub fn operation(op : Int32, now_ms : Double) -> Int32 {
       return 1
     }
   }
-  0
+  output.val = bytes
+  status
 }
