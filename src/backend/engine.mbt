@@ -227,14 +227,10 @@ pub fn from_wire_value(
 
 ///|
 fn validate_sql_scope(sql : String) -> Unit raise ExecutionError {
-  match @engine.parse_sql(sql) {
-    Ok(Set(..) | Reset(..) | Pragma(..)) =>
+  match @engine.classify_sql(sql) {
+    Ok(@engine.SessionControl) =>
       raise Unsupported("session settings require per-connection engine state")
-    Ok(
-      CreateTable(temp=true, ..)
-      | CreateTableAs(temp=true, ..)
-      | CreateView(temp=true, ..),
-    ) =>
+    Ok(@engine.TempDdl) =>
       raise Unsupported("temporary objects require per-connection engine state")
     Ok(_) => ()
     Err(@engine.NotSupported(feature~, detail~)) =>
@@ -366,15 +362,9 @@ fn normalize_empty_schema(
   if !names.is_empty() || !types.is_empty() {
     return (names, types)
   }
-  match @engine.parse_sql(sql) {
-    Ok(
-      BeginTransaction
-      | CommitTransaction
-      | RollbackTransaction
-      | Set(..)
-      | Reset(..)
-      | Pragma(..),
-    ) => (["Success"], [@codec.Type::Boolean])
+  match @engine.classify_sql(sql) {
+    Ok(@engine.TransactionControl | @engine.SessionControl) =>
+      (["Success"], [@codec.Type::Boolean])
     _ => (["Count"], [@codec.Type::BigInt])
   }
 }

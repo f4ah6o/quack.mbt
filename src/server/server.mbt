@@ -713,7 +713,9 @@ fn Server::build_active_connections_db(self : Server) -> @engine.Database {
     }
     let started_sql = match session.active_query_id {
       Some(_) =>
-        sql_quote(@engine.timestamp_string(session.query_started_ms * 1000L)) +
+        sql_quote(
+          @engine.Scalar::Timestamp(session.query_started_ms * 1000L).to_duckdb_string(),
+        ) +
         "::TIMESTAMP"
       None => "NULL::TIMESTAMP"
     }
@@ -1135,8 +1137,8 @@ fn parse_scan_data_call(
   }
   let fields_sql = slice_str(args_rest, struct_open + 1, struct_close)
   let ddl = "CREATE TABLE __quack_send_schema(" + fields_sql + ")"
-  match @engine.parse_sql(ddl) {
-    Ok(CreateTable(columns~, ..)) => {
+  match @engine.parse_create_table_schema(ddl) {
+    Ok((_, columns)) => {
       let names : Array[String] = []
       let types : Array[@engine.LogicalType] = []
       for col in columns {

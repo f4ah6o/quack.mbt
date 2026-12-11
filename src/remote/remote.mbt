@@ -446,8 +446,8 @@ fn extract_table_from_ddl(
   ddl : String,
   session : RemoteSession,
 ) -> @engine.ExternalTable? {
-  match @engine.parse_sql(ddl) {
-    Ok(CreateTable(name~, columns~, ..)) => {
+  match @engine.parse_create_table_schema(ddl) {
+    Ok((name, columns)) => {
       let col_names : Array[String] = []
       let col_types : Array[@engine.LogicalType] = []
       for col in columns {
