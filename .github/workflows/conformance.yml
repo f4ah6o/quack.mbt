@@ -21,8 +21,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24.22.3
       - run: bash scripts/install-moonbit.sh
@@ -39,7 +39,7 @@ jobs:
           node scripts/build-browser.mjs
           python3 scripts/oracle.py "$RUNNER_TEMP/duckdb" _build/native/debug/build/f4ah6o/quack/native_cli/native_cli.exe --browser
       - if: always() && runner.os == 'Linux' && matrix.target == 'native'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: upstream-wire-fixtures
           path: test-results/oracle/
@@ -52,8 +52,8 @@ jobs:
       matrix:
         browser: [chromium, firefox, webkit]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24.22.3
       - run: bash scripts/install-moonbit.sh
@@ -65,7 +65,7 @@ jobs:
           node scripts/build-browser.mjs | tee test-results/bundles.txt
           QUACK_BROWSER=${{ matrix.browser }} node tests/browser.mjs | tee test-results/browser.jsonl
       - if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: browser-${{ matrix.browser }}
           path: |
